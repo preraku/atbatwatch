@@ -374,9 +374,9 @@ func currentUserID(r *http.Request) int64 {
 // ---------------------------------------------------------------------------
 
 type signupRequest struct {
-	Email          string `json:"email"`
-	Password       string `json:"password"`
-	DiscordWebhook string `json:"discord_webhook"`
+	Email          string  `json:"email"`
+	Password       string  `json:"password"`
+	DiscordWebhook *string `json:"discord_webhook"`
 }
 
 func handleSignup(w http.ResponseWriter, r *http.Request) {
@@ -385,8 +385,8 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "Invalid JSON")
 		return
 	}
-	if req.Email == "" || req.Password == "" || req.DiscordWebhook == "" {
-		writeError(w, http.StatusUnprocessableEntity, "email, password, and discord_webhook are required")
+	if req.Email == "" || req.Password == "" {
+		writeError(w, http.StatusUnprocessableEntity, "email and password are required")
 		return
 	}
 
@@ -399,11 +399,17 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var targetType *string
+	if req.DiscordWebhook != nil && *req.DiscordWebhook != "" {
+		t := "discord"
+		targetType = &t
+	}
+
 	var userID int64
 	err = dbPool.QueryRow(ctx,
 		`INSERT INTO users (email, password_hash, notification_target_type, notification_target_id)
-		 VALUES ($1, $2, 'discord', $3) RETURNING user_id`,
-		req.Email, hash, req.DiscordWebhook,
+		 VALUES ($1, $2, $3, $4) RETURNING user_id`,
+		req.Email, hash, targetType, req.DiscordWebhook,
 	).Scan(&userID)
 	if err != nil {
 		var pgErr *pgconn.PgError
