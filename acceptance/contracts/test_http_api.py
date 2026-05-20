@@ -48,10 +48,10 @@ async def test_signup_duplicate_email_returns_409(http, db):
 
 
 async def test_signup_missing_field_returns_422(http):
-    # Missing discord_webhook
+    # discord_webhook is optional; email and password are still required
     resp = await http.post(
         "/auth/signup",
-        json={"email": f"missing-{uuid.uuid4()}@example.com", "password": "pass"},
+        json={"email": f"missing-{uuid.uuid4()}@example.com"},
     )
     assert resp.status_code == 422
 
