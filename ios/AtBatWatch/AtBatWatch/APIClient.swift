@@ -106,8 +106,8 @@ final class APIClient {
         try await executeVoid(makeRequest(method, path))
     }
 
-    private func makeRequest(_ method: String, _ path: String) -> URLRequest {
-        var req = URLRequest(url: base.appending(path: path))
+    func makeRequest(_ method: String, _ path: String) -> URLRequest {
+        var req = URLRequest(url: URL(string: path, relativeTo: base)!)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }

@@ -120,7 +120,7 @@ services:
     env_file: .env
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8000:8000"
+      - "${API_BIND:-127.0.0.1}:8000:8000"
     depends_on:
       migrate:
         condition: service_completed_successfully
