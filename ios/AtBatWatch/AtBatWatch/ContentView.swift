@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct ContentView: View {
-    @State private var appState = AppState()
+    @Environment(AppState.self) private var appState
 
     var body: some View {
         Group {
@@ -11,6 +11,6 @@ struct ContentView: View {
                 AuthView()
             }
         }
-        .environment(appState)
+        .task { appState.refreshPushRegistration() }
     }
 }

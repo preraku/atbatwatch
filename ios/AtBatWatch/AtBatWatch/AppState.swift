@@ -1,5 +1,7 @@
 import Foundation
 import Observation
+import UIKit
+import UserNotifications
 
 @Observable
 final class AppState {
@@ -7,12 +9,19 @@ final class AppState {
     var follows: [Player] = []
     var isLoadingFollows = false
     var followsError: String?
+    var pushPermissionDenied = false
+    var pendingDeviceToken: String?
 
     func login(email: String, password: String) async throws {
         let token = try await APIClient.shared.login(email: email, password: password)
         APIClient.shared.token = token
         isLoggedIn = true
         await loadFollows()
+        if let pending = pendingDeviceToken {
+            pendingDeviceToken = nil
+            await handleDeviceToken(pending)
+        }
+        Task { await requestPushPermission() }
     }
 
     func signup(email: String, password: String) async throws {
@@ -20,12 +29,18 @@ final class AppState {
         APIClient.shared.token = token
         isLoggedIn = true
         await loadFollows()
+        if let pending = pendingDeviceToken {
+            pendingDeviceToken = nil
+            await handleDeviceToken(pending)
+        }
+        Task { await requestPushPermission() }
     }
 
     func logout() {
         APIClient.shared.token = nil
         isLoggedIn = false
         follows = []
+        pendingDeviceToken = nil
     }
 
     func loadFollows() async {
@@ -62,6 +77,49 @@ final class AppState {
             }
         } catch {
             followsError = error.localizedDescription
+        }
+    }
+
+    // MARK: - Push notifications
+
+    func refreshPushRegistration() {
+        guard isLoggedIn else { return }
+        Task { await requestPushPermission() }
+    }
+
+    func requestPushPermission() async {
+        let current = await UNUserNotificationCenter.current().notificationSettings()
+        switch current.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            pushPermissionDenied = false
+            await MainActor.run { UIApplication.shared.registerForRemoteNotifications() }
+            return
+        case .denied:
+            pushPermissionDenied = true
+            return
+        case .notDetermined:
+            break
+        @unknown default:
+            return
+        }
+
+        guard let granted = try? await UNUserNotificationCenter.current()
+            .requestAuthorization(options: [.alert, .sound, .badge]), granted else {
+            pushPermissionDenied = true
+            return
+        }
+        pushPermissionDenied = false
+        await MainActor.run { UIApplication.shared.registerForRemoteNotifications() }
+    }
+
+    func handleDeviceToken(_ hex: String) async {
+        guard isLoggedIn else { pendingDeviceToken = hex; return }
+        do {
+            try await APIClient.shared.updateDeviceToken(hex)
+            print("[APNs] device token registered with backend")
+        } catch {
+            // TODO: retry on transient network failure
+            print("[APNs] failed to register token:", error)
         }
     }
 }

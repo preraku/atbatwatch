@@ -2,6 +2,7 @@ import SwiftUI
 
 struct DashboardView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showingSearch = false
 
     var body: some View {
@@ -36,7 +37,43 @@ struct DashboardView: View {
                 SearchView()
                     .environment(appState)
             }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { appState.refreshPushRegistration() }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if appState.pushPermissionDenied {
+                    PushPermissionBanner()
+                }
+            }
         }
+    }
+}
+
+struct PushPermissionBanner: View {
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "bell.slash.fill")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Notifications disabled")
+                    .font(.footnote.bold())
+                Text("Enable in Settings to receive at-bat alerts.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            .font(.footnote.bold())
+            .buttonStyle(.bordered)
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 10)
+        .background(.regularMaterial)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }
 

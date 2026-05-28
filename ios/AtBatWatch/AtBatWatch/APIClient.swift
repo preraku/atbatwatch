@@ -67,6 +67,11 @@ final class APIClient {
         try await send("DELETE", "/me/follows/\(playerID)")
     }
 
+    func updateDeviceToken(_ hex: String) async throws {
+        struct Body: Encodable { let device_token: String; let platform: String }
+        try await send("PATCH", "/me/device-token", body: Body(device_token: hex, platform: "ios"))
+    }
+
     func updatePrefs(playerID: Int64, notifyAtBat: Bool, notifyOnDeck: Bool) async throws {
         struct Body: Encodable {
             let notify_at_bat: Bool
