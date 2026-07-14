@@ -145,7 +145,7 @@ func getFollowers(ctx context.Context, pool *pgxpool.Pool, playerID int64, state
 	// For at_bat events we include followers who want at_bat OR on_deck notifications;
 	// the on_deck-only subset is needed for the game-start edge case handled in delivery.
 	rows, err := pool.Query(ctx,
-		`SELECT u.user_id, u.notification_target_id, f.notify_at_bat, f.notify_on_deck
+		`SELECT u.user_id, COALESCE(u.notification_target_id, ''), f.notify_at_bat, f.notify_on_deck
 		 FROM users u
 		 JOIN follows f ON u.user_id = f.user_id
 		 WHERE f.player_id = $1
@@ -192,6 +192,11 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 
 	anyFailed := false
 	for _, f := range followers {
+		// App-signup users have no Discord webhook; they get no delivery
+		// channel until APNs delivery lands.
+		if f.webhookURL == "" {
+			continue
+		}
 		delivery := make(map[string]interface{}, len(fields)+4)
 		for k, v := range fields {
 			delivery[k] = v
