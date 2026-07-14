@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/preraku/atbatwatch/internal/apns"
 	"github.com/preraku/atbatwatch/internal/metrics"
 )
 
@@ -49,7 +51,15 @@ var (
 		Name: "delivery_errors_total",
 		Help: "Total delivery errors by type.",
 	}, []string{"type"})
+
+	apnsDeliveredTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "apns_notifications_delivered_total",
+		Help: "Total APNs push notifications successfully delivered.",
+	})
 )
+
+// apnsClient is nil when APNs env vars are not configured (Discord-only mode).
+var apnsClient *apns.Client
 
 func main() {
 	args := os.Args[1:]
@@ -60,6 +70,16 @@ func main() {
 		printHelp()
 		os.Exit(0)
 	}
+
+	var err error
+	apnsClient, err = apns.NewFromEnv()
+	if err != nil {
+		log.Fatalf("apns config: %v", err)
+	}
+	if apnsClient == nil {
+		log.Println("APNs not configured; push delivery disabled.")
+	}
+
 	switch args[0] {
 	case "run-delivery":
 		metrics.StartServer()
@@ -151,8 +171,9 @@ type discordPayload struct {
 	Embeds []discordEmbed `json:"embeds"`
 }
 
-// formatEmbed builds a Discord embed for an at-bat or on-deck notification.
-func formatEmbed(fields map[string]interface{}) discordPayload {
+// formatNotification builds the shared notification text plus the MLB.TV link
+// and Discord embed color for an at-bat or on-deck event.
+func formatNotification(fields map[string]interface{}) (title, mlbURL string, color int) {
 	playerName := str(fields["player_name"])
 	state := str(fields["state"])
 	awayTeam := str(fields["away_team_name"])
@@ -163,7 +184,6 @@ func formatEmbed(fields map[string]interface{}) discordPayload {
 	gameID := str(fields["game_id"])
 
 	var label string
-	var color int
 	if state == "at_bat" {
 		label = "⚾ AT BAT"
 		color = 0xE8572A // MLB orange
@@ -182,21 +202,20 @@ func formatEmbed(fields map[string]interface{}) discordPayload {
 		suffix = fmt.Sprintf(" — %s %d, %d %s", inningHalf, inning, outs, outWord)
 	}
 
-	title := fmt.Sprintf("%s: %s (%s @ %s%s)", label, playerName, awayTeam, homeTeam, suffix)
+	title = fmt.Sprintf("%s: %s (%s @ %s%s)", label, playerName, awayTeam, homeTeam, suffix)
 
-	var mlbURL string
 	if gameID != "" && gameID != "0" {
 		mlbURL = fmt.Sprintf("https://www.mlb.com/tv/g%s", gameID)
 	}
-
-	return discordPayload{
-		Embeds: []discordEmbed{{Title: title, URL: mlbURL, Color: color}},
-	}
+	return title, mlbURL, color
 }
 
 func str(v interface{}) string {
 	if s, ok := v.(string); ok {
 		return s
+	}
+	if v == nil {
+		return ""
 	}
 	return fmt.Sprint(v)
 }
@@ -248,6 +267,17 @@ func shouldNotify(prefs notifPrefs, state string, hasPriorOnDeck bool) bool {
 	return prefs.notifyOnDeck && !hasPriorOnDeck
 }
 
+// clearDeviceToken drops a token APNs reported as unregistered. The token
+// match guards against clobbering a newer token registered concurrently.
+func clearDeviceToken(ctx context.Context, pool *pgxpool.Pool, userID int64, token string) error {
+	_, err := pool.Exec(ctx,
+		`UPDATE users SET device_token=NULL, device_platform=NULL
+		 WHERE user_id=$1 AND device_token=$2`,
+		userID, token,
+	)
+	return err
+}
+
 // logSent inserts a notification_log row; ON CONFLICT DO NOTHING handles races.
 func logSent(ctx context.Context, pool *pgxpool.Pool, eventID string, userID, playerID int64, state, gameID string) error {
 	_, err := pool.Exec(ctx,
@@ -285,6 +315,8 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 	state := str(fields["state"])
 	gameID := str(fields["game_id"])
 	webhookURL := str(fields["webhook_url"])
+	deviceToken := str(fields["device_token"])
+	devicePlatform := str(fields["device_platform"])
 
 	sent, err := alreadySent(ctx, pool, eventID, userID)
 	if err != nil {
@@ -319,18 +351,58 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 		return
 	}
 
-	payload := formatEmbed(fields)
-	if err := postWebhook(webhookURL, payload); err != nil {
-		log.Printf("Discord delivery failed for user %d: %v", userID, err)
-		deliveryErrorsTotal.WithLabelValues("webhook").Inc()
-		return // don't ACK — retain for retry
-	}
-	notificationsDeliveredTotal.Inc()
+	title, mlbURL, color := formatNotification(fields)
+	successes, transientFailures := 0, 0
 
-	if err := logSent(ctx, pool, eventID, userID, playerID, state, gameID); err != nil {
-		log.Printf("log_sent failed for msg %s: %v", msgID, err)
-		deliveryErrorsTotal.WithLabelValues("db").Inc()
-		// We already sent the webhook; best-effort log. Still ACK.
+	if webhookURL != "" {
+		payload := discordPayload{
+			Embeds: []discordEmbed{{Title: title, URL: mlbURL, Color: color}},
+		}
+		if err := postWebhook(webhookURL, payload); err != nil {
+			log.Printf("Discord delivery failed for user %d: %v", userID, err)
+			deliveryErrorsTotal.WithLabelValues("webhook").Inc()
+			transientFailures++
+		} else {
+			notificationsDeliveredTotal.Inc()
+			successes++
+		}
+	}
+
+	if deviceToken != "" && devicePlatform == "ios" && apnsClient != nil {
+		err := apnsClient.Send(ctx, deviceToken, title, mlbURL)
+		switch {
+		case err == nil:
+			apnsDeliveredTotal.Inc()
+			successes++
+		case errors.Is(err, apns.ErrUnregistered):
+			// Permanent: the app was uninstalled or the token rotated.
+			// Drop the token and don't hold the message for retry.
+			log.Printf("APNs token unregistered for user %d; clearing", userID)
+			deliveryErrorsTotal.WithLabelValues("apns_unregistered").Inc()
+			if err := clearDeviceToken(ctx, pool, userID, deviceToken); err != nil {
+				log.Printf("clear device token for user %d: %v", userID, err)
+			}
+		default:
+			log.Printf("APNs delivery failed for user %d: %v", userID, err)
+			deliveryErrorsTotal.WithLabelValues("apns").Inc()
+			transientFailures++
+		}
+	}
+
+	// Retry (no ACK) only when nothing was delivered and at least one channel
+	// failed transiently. A partial success is ACKed rather than retried —
+	// the idempotency log is per user, so a retry would double-send the
+	// channel that already succeeded.
+	if successes == 0 && transientFailures > 0 {
+		return
+	}
+
+	if successes > 0 {
+		if err := logSent(ctx, pool, eventID, userID, playerID, state, gameID); err != nil {
+			log.Printf("log_sent failed for msg %s: %v", msgID, err)
+			deliveryErrorsTotal.WithLabelValues("db").Inc()
+			// Already sent; best-effort log. Still ACK.
+		}
 	}
 
 	rdb.XAck(ctx, deliveriesStream, deliveryGroup, msgID)

@@ -246,6 +246,8 @@ async def test_fanout_delivery_fields_include_user_fields(
     expected_keys = _REQUIRED_TRANSITION_FIELDS | {
         "user_id",
         "webhook_url",
+        "device_token",
+        "device_platform",
         "notify_at_bat",
         "notify_on_deck",
     }

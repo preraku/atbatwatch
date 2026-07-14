@@ -134,10 +134,12 @@ func reclaimPEL(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client) {
 }
 
 type follower struct {
-	userID       int64
-	webhookURL   string
-	notifyAtBat  bool
-	notifyOnDeck bool
+	userID         int64
+	webhookURL     string
+	deviceToken    string
+	devicePlatform string
+	notifyAtBat    bool
+	notifyOnDeck   bool
 }
 
 func getFollowers(ctx context.Context, pool *pgxpool.Pool, playerID int64, state string) ([]follower, error) {
@@ -145,7 +147,9 @@ func getFollowers(ctx context.Context, pool *pgxpool.Pool, playerID int64, state
 	// For at_bat events we include followers who want at_bat OR on_deck notifications;
 	// the on_deck-only subset is needed for the game-start edge case handled in delivery.
 	rows, err := pool.Query(ctx,
-		`SELECT u.user_id, COALESCE(u.notification_target_id, ''), f.notify_at_bat, f.notify_on_deck
+		`SELECT u.user_id, COALESCE(u.notification_target_id, ''),
+		        COALESCE(u.device_token, ''), COALESCE(u.device_platform, ''),
+		        f.notify_at_bat, f.notify_on_deck
 		 FROM users u
 		 JOIN follows f ON u.user_id = f.user_id
 		 WHERE f.player_id = $1
@@ -163,7 +167,7 @@ func getFollowers(ctx context.Context, pool *pgxpool.Pool, playerID int64, state
 	var followers []follower
 	for rows.Next() {
 		var f follower
-		if err := rows.Scan(&f.userID, &f.webhookURL, &f.notifyAtBat, &f.notifyOnDeck); err != nil {
+		if err := rows.Scan(&f.userID, &f.webhookURL, &f.deviceToken, &f.devicePlatform, &f.notifyAtBat, &f.notifyOnDeck); err != nil {
 			return nil, err
 		}
 		followers = append(followers, f)
@@ -192,17 +196,17 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 
 	anyFailed := false
 	for _, f := range followers {
-		// App-signup users have no Discord webhook; they get no delivery
-		// channel until APNs delivery lands.
-		if f.webhookURL == "" {
-			continue
+		if f.webhookURL == "" && f.deviceToken == "" {
+			continue // no delivery channel
 		}
-		delivery := make(map[string]interface{}, len(fields)+4)
+		delivery := make(map[string]interface{}, len(fields)+6)
 		for k, v := range fields {
 			delivery[k] = v
 		}
 		delivery["user_id"] = fmt.Sprintf("%d", f.userID)
 		delivery["webhook_url"] = f.webhookURL
+		delivery["device_token"] = f.deviceToken
+		delivery["device_platform"] = f.devicePlatform
 		delivery["notify_at_bat"] = fmt.Sprintf("%t", f.notifyAtBat)
 		delivery["notify_on_deck"] = fmt.Sprintf("%t", f.notifyOnDeck)
 

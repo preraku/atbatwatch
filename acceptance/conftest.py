@@ -155,8 +155,16 @@ class WebhookCaptureClient:
     def __init__(self, base_url: str):
         self._base = base_url
 
-    def get_captured(self, webhook_id: Optional[str] = None) -> list[dict]:
-        params = {"webhook_id": webhook_id} if webhook_id else {}
+    def get_captured(
+        self,
+        webhook_id: Optional[str] = None,
+        device_token: Optional[str] = None,
+    ) -> list[dict]:
+        params: dict = {}
+        if webhook_id:
+            params["webhook_id"] = webhook_id
+        if device_token:
+            params["device_token"] = device_token
         return httpx.get(f"{self._base}/captured", params=params, timeout=5).json()
 
     def reset(self) -> None:

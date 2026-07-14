@@ -34,7 +34,7 @@ Four components communicate via Redis Streams:
 
 1. **poller** — polls MLB live feeds every N seconds; emits offense-state changes to `events:transitions`
 2. **fanout** — reads `events:transitions`, queries DB for followers, writes per-user jobs to `events:deliveries`
-3. **delivery** — reads `events:deliveries`, POSTs Discord webhook, logs to `notification_log` (idempotent on `event_id`)
+3. **delivery** — reads `events:deliveries`, POSTs Discord webhook and/or sends APNs push (see `docs/apns_setup.md`), logs to `notification_log` (idempotent on `event_id`)
 4. **api** — HTTP API on `:8000`; signup/login (argon2id + JWT), player search, and follow management
 
 In production all four run as separate Docker Compose services.

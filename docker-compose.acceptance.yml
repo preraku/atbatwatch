@@ -164,6 +164,14 @@ services:
       DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
       REDIS_URL: redis://redis:6379/0
       JWT_SECRET: acceptance-test-secret-do-not-use-in-prod
+      # APNs pointed at the capture stub; test-only signing key.
+      APNS_BASE_URL: http://webhook-capture:9002
+      APNS_KEY_PATH: /apns_test_key.p8
+      APNS_KEY_ID: TESTKEY123
+      APNS_TEAM_ID: TESTTEAM12
+      APNS_TOPIC: com.prerak.upadhyaya.AtBatWatch
+    volumes:
+      - ./fixtures/apns_test_key.p8:/apns_test_key.p8:ro
     profiles: ["workers"]
     depends_on:
       migrate:
