@@ -191,6 +191,9 @@ func runAPI() error {
 	mux.HandleFunc("DELETE /me/follows/{player_id}", instrument("DELETE /me/follows/{player_id}", authMiddleware(handleDeleteFollow)))
 	mux.HandleFunc("PATCH /me/follows/{player_id}", instrument("PATCH /me/follows/{player_id}", authMiddleware(handleUpdateFollowPrefs)))
 
+	// Device token registration for mobile push (auth required)
+	mux.HandleFunc("PATCH /me/device-token", instrument("PATCH /me/device-token", authMiddleware(handleUpdateDeviceToken)))
+
 	// Player search (auth required)
 	mux.HandleFunc("GET /players/search", instrument("GET /players/search", authMiddleware(handlePlayerSearch)))
 
@@ -638,6 +641,54 @@ func handleUpdateFollowPrefs(w http.ResponseWriter, r *http.Request) {
 	}
 	if result.RowsAffected() == 0 {
 		writeError(w, http.StatusNotFound, "Follow not found")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ---------------------------------------------------------------------------
+// Device token handler
+// ---------------------------------------------------------------------------
+
+type deviceTokenRequest struct {
+	DeviceToken string `json:"device_token"`
+	Platform    string `json:"platform"`
+}
+
+func handleUpdateDeviceToken(w http.ResponseWriter, r *http.Request) {
+	var req deviceTokenRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "Invalid JSON")
+		return
+	}
+	if len(req.DeviceToken) > 512 {
+		writeError(w, http.StatusUnprocessableEntity, "device_token too long")
+		return
+	}
+
+	userID := currentUserID(r)
+	ctx := r.Context()
+
+	// Empty token clears the registration (e.g. logout or push opt-out).
+	var token, platform *string
+	if req.DeviceToken != "" {
+		if req.Platform == "" {
+			req.Platform = "ios"
+		}
+		if req.Platform != "ios" && req.Platform != "android" {
+			writeError(w, http.StatusUnprocessableEntity, "platform must be ios or android")
+			return
+		}
+		token, platform = &req.DeviceToken, &req.Platform
+	}
+
+	_, err := dbPool.Exec(ctx,
+		`UPDATE users SET device_token=$2, device_platform=$3 WHERE user_id=$1`,
+		userID, token, platform,
+	)
+	if err != nil {
+		log.Printf("update device token: %v", err)
+		writeError(w, http.StatusInternalServerError, "Database error")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
