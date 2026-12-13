@@ -170,7 +170,7 @@ services:
         max-file: "1"
 
   grafana:
-    image: grafana/grafana-oss:latest
+    image: grafana/grafana:latest
     restart: unless-stopped
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}

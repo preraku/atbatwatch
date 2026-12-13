@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 WORKDIR /build
 COPY go.mod go.sum ./
 RUN go mod download
@@ -6,7 +6,7 @@ COPY internal/ ./internal/
 COPY cmd/poller/ ./cmd/poller/
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o atbatwatch ./cmd/poller/
 
-FROM alpine:3.21
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates tzdata
 COPY --from=builder /build/atbatwatch /usr/local/bin/atbatwatch
 ENTRYPOINT ["atbatwatch"]

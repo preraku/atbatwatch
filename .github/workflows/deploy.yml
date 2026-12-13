@@ -54,7 +54,9 @@ jobs:
             set -euo pipefail
             cd /opt/atbatwatch
             git pull --ff-only origin main
-            docker compose -f docker-compose.prod.yml up -d --build --remove-orphans --force-recreate
+            docker compose -f docker-compose.prod.yml pull --ignore-buildable
+            docker compose -f docker-compose.prod.yml build --pull
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans --force-recreate
             docker image prune -f
             echo "Deploy complete: $(git rev-parse --short HEAD)"
           REMOTE
