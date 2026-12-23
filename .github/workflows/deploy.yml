@@ -55,7 +55,9 @@ jobs:
             cd /opt/atbatwatch
             git pull --ff-only origin main
             docker compose -f docker-compose.prod.yml pull --ignore-buildable
-            docker compose -f docker-compose.prod.yml build --pull
+            for svc in migrate api poller fanout delivery; do
+              docker compose -f docker-compose.prod.yml build --pull "$svc"
+            done
             docker compose -f docker-compose.prod.yml up -d --remove-orphans --force-recreate
             docker image prune -f
             echo "Deploy complete: $(git rev-parse --short HEAD)"
