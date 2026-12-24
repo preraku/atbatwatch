@@ -51,20 +51,29 @@ jobs:
               -o StrictHostKeyChecking=no \
               /tmp/app.env deploy@"$DEPLOY_HOST":/opt/atbatwatch/.env
 
+          REFRESH_IMAGES="false"
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            REFRESH_IMAGES="true"
+          fi
+
           ssh -i /tmp/deploy_key \
               -o StrictHostKeyChecking=no \
               -o BatchMode=yes \
-              deploy@"$DEPLOY_HOST" << 'REMOTE'
+              deploy@"$DEPLOY_HOST" "REFRESH_IMAGES=${REFRESH_IMAGES} bash -s" << 'REMOTE'
             set -euo pipefail
             cd /opt/atbatwatch
             git pull --ff-only origin main
-            docker compose -f docker-compose.prod.yml pull --ignore-buildable
-            for svc in migrate api poller fanout delivery; do
-              docker compose -f docker-compose.prod.yml build --pull "$svc"
-            done
-            docker compose -f docker-compose.prod.yml up -d --remove-orphans --force-recreate
+            if [[ "$REFRESH_IMAGES" == "true" ]]; then
+              docker compose -f docker-compose.prod.yml pull --ignore-buildable
+              docker compose -f docker-compose.prod.yml build --pull migrate api
+            else
+              docker compose -f docker-compose.prod.yml build migrate api
+            fi
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans
             docker image prune -f
-            docker builder prune -f --reserved-space=2GB
+            if [[ "$REFRESH_IMAGES" == "true" ]]; then
+              docker builder prune -f --reserved-space=2GB
+            fi
             echo "Deploy complete: $(git rev-parse --short HEAD)"
           REMOTE
 

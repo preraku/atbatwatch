@@ -55,9 +55,10 @@ services:
         max-file: "1"
 
   poller:
+    image: atbatwatch-app:latest
     build:
       context: .
-      dockerfile: docker/poller.Dockerfile
+      dockerfile: docker/app.Dockerfile
     command: ["atbatwatch", "run-poller"]
     env_file: .env
     restart: unless-stopped
@@ -73,9 +74,10 @@ services:
         max-file: "1"
 
   fanout:
+    image: atbatwatch-app:latest
     build:
       context: .
-      dockerfile: docker/fanout.Dockerfile
+      dockerfile: docker/app.Dockerfile
     command: ["atbatwatch", "run-fanout"]
     env_file: .env
     restart: unless-stopped
@@ -93,9 +95,10 @@ services:
         max-file: "1"
 
   delivery:
+    image: atbatwatch-app:latest
     build:
       context: .
-      dockerfile: docker/delivery.Dockerfile
+      dockerfile: docker/app.Dockerfile
     command: ["atbatwatch", "run-delivery"]
     env_file: .env
     restart: unless-stopped
@@ -113,9 +116,10 @@ services:
         max-file: "1"
 
   api:
+    image: atbatwatch-app:latest
     build:
       context: .
-      dockerfile: docker/api.Dockerfile
+      dockerfile: docker/app.Dockerfile
     command: ["atbatwatch", "run-api"]
     env_file: .env
     restart: unless-stopped

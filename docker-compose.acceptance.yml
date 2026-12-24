@@ -93,9 +93,10 @@ services:
       retries: 10
 
   api:
+    image: atbatwatch-app:latest
     build:
       context: .
-      dockerfile: ${API_DOCKERFILE:-docker/api.Dockerfile}
+      dockerfile: ${API_DOCKERFILE:-docker/app.Dockerfile}
     command: ["atbatwatch", "run-api"]
     environment:
       DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
@@ -121,9 +122,10 @@ services:
 
   # Worker services — not started by `up`; tests drive them via `docker compose run --rm`.
   poller:
+    image: atbatwatch-app:latest
     build:
       context: .
-      dockerfile: ${POLLER_DOCKERFILE:-docker/poller.Dockerfile}
+      dockerfile: ${POLLER_DOCKERFILE:-docker/app.Dockerfile}
     environment:
       DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
       REDIS_URL: redis://redis:6379/0
@@ -140,9 +142,10 @@ services:
         condition: service_healthy
 
   fanout:
+    image: atbatwatch-app:latest
     build:
       context: .
-      dockerfile: ${FANOUT_DOCKERFILE:-docker/fanout.Dockerfile}
+      dockerfile: ${FANOUT_DOCKERFILE:-docker/app.Dockerfile}
     environment:
       DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
       REDIS_URL: redis://redis:6379/0
@@ -157,9 +160,10 @@ services:
         condition: service_healthy
 
   delivery:
+    image: atbatwatch-app:latest
     build:
       context: .
-      dockerfile: ${DELIVERY_DOCKERFILE:-docker/delivery.Dockerfile}
+      dockerfile: ${DELIVERY_DOCKERFILE:-docker/app.Dockerfile}
     environment:
       DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
       REDIS_URL: redis://redis:6379/0
