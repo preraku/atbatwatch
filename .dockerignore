@@ -1,0 +1,12 @@
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+!migrations/
+!alembic.ini
+!acceptance/
+acceptance/*
+!acceptance/stubs/
+**/__pycache__/
+*.pyc
