@@ -1,4 +1,4 @@
-package main
+package api
 
 import (
 	"context"
@@ -70,11 +70,7 @@ var (
 // Entry point
 // ---------------------------------------------------------------------------
 
-func main() {
-	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "atbatwatch" {
-		args = args[1:]
-	}
+func Main(args []string) {
 	if len(args) == 0 {
 		printHelp()
 		os.Exit(0)

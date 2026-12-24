@@ -1,4 +1,4 @@
-package main
+package delivery
 
 import (
 	"bytes"
@@ -61,11 +61,7 @@ var (
 // apnsClient is nil when APNs env vars are not configured (Discord-only mode).
 var apnsClient *apns.Client
 
-func main() {
-	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "atbatwatch" {
-		args = args[1:]
-	}
+func Main(args []string) {
 	if len(args) == 0 {
 		printHelp()
 		os.Exit(0)

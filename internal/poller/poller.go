@@ -1,4 +1,4 @@
-package main
+package poller
 
 import (
 	"context"
@@ -79,11 +79,7 @@ var terminalStatuses = map[string]bool{
 // Entry point
 // ---------------------------------------------------------------------------
 
-func main() {
-	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "atbatwatch" {
-		args = args[1:]
-	}
+func Main(args []string) {
 	if len(args) == 0 {
 		printHelp()
 		os.Exit(0)

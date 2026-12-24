@@ -47,34 +47,73 @@ jobs:
             [[ -n "$GRAFANA_ADMIN_PASSWORD" ]] && echo "GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}" || true
           } > /tmp/app.env
 
-          scp -i /tmp/deploy_key \
-              -o StrictHostKeyChecking=no \
-              /tmp/app.env deploy@"$DEPLOY_HOST":/opt/atbatwatch/.env
-
           REFRESH_IMAGES="false"
           if [[ "${{ github.event_name }}" == "schedule" || "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             REFRESH_IMAGES="true"
           fi
 
-          ssh -i /tmp/deploy_key \
-              -o StrictHostKeyChecking=no \
-              -o BatchMode=yes \
-              deploy@"$DEPLOY_HOST" "REFRESH_IMAGES=${REFRESH_IMAGES} bash -s" << 'REMOTE'
-            set -euo pipefail
-            cd /opt/atbatwatch
-            git pull --ff-only origin main
-            if [[ "$REFRESH_IMAGES" == "true" ]]; then
-              docker compose -f docker-compose.prod.yml pull --ignore-buildable
-              docker compose -f docker-compose.prod.yml build --pull migrate api
-            else
-              docker compose -f docker-compose.prod.yml build migrate api
-            fi
+          {
+            printf "cat <<'__ATBATWATCH_ENV__' > /opt/atbatwatch/.env.new\n"
+            cat /tmp/app.env
+            printf "__ATBATWATCH_ENV__\n"
+            cat <<'REMOTE'
+          set -euo pipefail
+          export BUILDX_NO_DEFAULT_ATTESTATIONS=1
+          cd /opt/atbatwatch
+
+          ENV_CHANGED="false"
+          if [[ ! -f .env ]] || ! cmp -s .env .env.new; then
+            ENV_CHANGED="true"
+          fi
+          mv .env.new .env
+
+          OLD_HEAD=$(git rev-parse HEAD)
+          git pull --ff-only origin main
+          NEW_HEAD=$(git rev-parse HEAD)
+          CHANGED=$(git diff --name-only "$OLD_HEAD" "$NEW_HEAD" || true)
+
+          MIGRATE_CHANGED="false"
+          APP_CHANGED="false"
+          INFRA_CHANGED="false"
+          if echo "$CHANGED" | grep -qE '^(migrations/|docker/migrate\.Dockerfile|alembic\.ini)'; then
+            MIGRATE_CHANGED="true"
+          fi
+          if echo "$CHANGED" | grep -qE '^(cmd/|internal/|go\.mod$|go\.sum$|docker/app\.Dockerfile$|\.dockerignore$)'; then
+            APP_CHANGED="true"
+          fi
+          if echo "$CHANGED" | grep -qE '^(docker-compose\.prod\.yml$|Caddyfile$|prometheus\.yml$|grafana/)'; then
+            INFRA_CHANGED="true"
+          fi
+
+          if [[ "$REFRESH_IMAGES" == "true" ]]; then
+            docker compose -f docker-compose.prod.yml pull --ignore-buildable
+            docker compose -f docker-compose.prod.yml build --pull migrate api
             docker compose -f docker-compose.prod.yml up -d --remove-orphans
             docker image prune -f
-            if [[ "$REFRESH_IMAGES" == "true" ]]; then
-              docker builder prune -f --reserved-space=2GB
+            docker builder prune -f --reserved-space=2GB
+          else
+            if [[ "$MIGRATE_CHANGED" == "true" ]]; then
+              docker compose -f docker-compose.prod.yml build migrate
             fi
-            echo "Deploy complete: $(git rev-parse --short HEAD)"
+            if [[ "$APP_CHANGED" == "true" ]]; then
+              docker compose -f docker-compose.prod.yml build api
+            fi
+
+            if [[ "$MIGRATE_CHANGED" == "true" || "$INFRA_CHANGED" == "true" || "$ENV_CHANGED" == "true" ]]; then
+              docker compose -f docker-compose.prod.yml up -d --remove-orphans
+            elif [[ "$APP_CHANGED" == "true" ]]; then
+              docker compose -f docker-compose.prod.yml up -d --no-deps api poller fanout delivery
+            fi
+
+            if [[ "$MIGRATE_CHANGED" == "true" || "$APP_CHANGED" == "true" ]]; then
+              docker image prune -f
+            fi
+          fi
+          echo "Deploy complete: $(git rev-parse --short HEAD)"
           REMOTE
+          } | ssh -i /tmp/deploy_key \
+              -o StrictHostKeyChecking=no \
+              -o BatchMode=yes \
+              deploy@"$DEPLOY_HOST" "REFRESH_IMAGES=${REFRESH_IMAGES} bash -s"
 
           rm -f /tmp/deploy_key /tmp/app.env

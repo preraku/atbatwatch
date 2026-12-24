@@ -5,9 +5,6 @@
 !internal/
 !migrations/
 !alembic.ini
-!docker/
-docker/*
-!docker/entrypoint.sh
 !acceptance/
 acceptance/*
 !acceptance/stubs/

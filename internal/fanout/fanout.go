@@ -1,4 +1,4 @@
-package main
+package fanout
 
 import (
 	"context"
@@ -42,14 +42,7 @@ var (
 	})
 )
 
-func main() {
-	args := os.Args[1:]
-	// When run via "docker run <image> atbatwatch <cmd>", ENTRYPOINT is already
-	// "atbatwatch", so the container receives ["atbatwatch", "atbatwatch", "<cmd>"].
-	// Strip the extra "atbatwatch" prefix if present.
-	if len(args) > 0 && args[0] == "atbatwatch" {
-		args = args[1:]
-	}
+func Main(args []string) {
 	if len(args) == 0 {
 		printHelp()
 		os.Exit(0)
