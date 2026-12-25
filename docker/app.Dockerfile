@@ -10,6 +10,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /atbatwatch ./cmd/atbatwatch
 
 FROM alpine:3.25
+LABEL org.opencontainers.image.source="https://github.com/preraku/atbatwatch"
 RUN apk add --no-cache ca-certificates tzdata wget
 COPY --from=builder /atbatwatch /usr/local/bin/atbatwatch
 USER nobody

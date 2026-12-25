@@ -9,6 +9,7 @@ docs/config
 docker-compose.override.yml
 *.pyc
 .venv/
+.build/
 memray*
 .playwright-cli/
 /api

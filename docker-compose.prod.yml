@@ -15,6 +15,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 10s
+      start_interval: 500ms
     logging:
       driver: json-file
       options:
@@ -32,6 +34,8 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 10s
+      start_interval: 500ms
     logging:
       driver: json-file
       options:
@@ -44,6 +48,11 @@ services:
       dockerfile: docker/migrate.Dockerfile
     command: ["alembic", "upgrade", "head"]
     env_file: .env
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./migrations:/app/migrations:ro
+      - ./alembic.ini:/app/alembic.ini:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -55,7 +64,7 @@ services:
         max-file: "1"
 
   poller:
-    image: atbatwatch-app:latest
+    image: ghcr.io/preraku/atbatwatch:latest
     build:
       context: .
       dockerfile: docker/app.Dockerfile
@@ -74,7 +83,7 @@ services:
         max-file: "1"
 
   fanout:
-    image: atbatwatch-app:latest
+    image: ghcr.io/preraku/atbatwatch:latest
     build:
       context: .
       dockerfile: docker/app.Dockerfile
@@ -95,7 +104,7 @@ services:
         max-file: "1"
 
   delivery:
-    image: atbatwatch-app:latest
+    image: ghcr.io/preraku/atbatwatch:latest
     build:
       context: .
       dockerfile: docker/app.Dockerfile
@@ -116,7 +125,7 @@ services:
         max-file: "1"
 
   api:
-    image: atbatwatch-app:latest
+    image: ghcr.io/preraku/atbatwatch:latest
     build:
       context: .
       dockerfile: docker/app.Dockerfile
@@ -136,6 +145,7 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+      start_interval: 500ms
     logging:
       driver: json-file
       options:

@@ -193,7 +193,7 @@ The flamegraph shows call stacks with bar widths proportional to memory allocate
 
 Optional (backup, only if you set up the Hetzner Storage Box):
 
-These also require editing deploy.yml "Deploy to Hetzner CX22" step's env vars.
+These also require editing ci.yml "Deploy to Hetzner CX22" step's env vars.
 
 ┌──────────────────┬───────────────────┐
 │      Secret      │       Notes       │

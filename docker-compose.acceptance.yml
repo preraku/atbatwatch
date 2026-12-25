@@ -12,6 +12,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 5s
+      start_interval: 500ms
 
   redis:
     image: redis:7-alpine
@@ -23,6 +25,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 5s
+      start_interval: 500ms
 
   migrate:
     build:
@@ -64,6 +68,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 5s
+      start_interval: 500ms
 
   webhook-capture:
     build:
@@ -91,6 +97,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 5s
+      start_interval: 500ms
 
   api:
     image: atbatwatch-app:latest
@@ -120,6 +128,7 @@ services:
       timeout: 10s
       retries: 12
       start_period: 10s
+      start_interval: 500ms
 
   # Worker services — not started by `up`; tests drive them via `docker compose run --rm`.
   poller:
