@@ -1,16 +1,22 @@
 """Acceptance test fixtures.
 
-The stack (postgres, redis, api, mlb-stub, webhook-capture) is started once per
-session if not already running.  Per-test fixtures reset shared state so tests
-are fully isolated.
+The stack (postgres, redis, api, worker, mlb-stub, webhook-capture) is started
+once per session if not already running.  Per-test fixtures reset shared state
+so tests are fully isolated.
 
-Worker commands (poll-once, fanout-once, delivery-once) are invoked via
-`docker compose run --rm` — see the `run_worker` fixture.
+Worker commands (poll-once, fanout-once, delivery-once, parse-diff-patch, and
+background loops) are invoked inside the running `worker` container via
+`docker exec` — see the `run_worker` and `start_worker` fixtures.
 """
 
+import os
+import platform
+import shlex
+import shutil
 import subprocess
 import uuid
 from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -41,13 +47,79 @@ _WEBHOOK_CAPTURE_INTERNAL = "http://webhook-capture:9002"
 # ---------------------------------------------------------------------------
 
 
-def _compose(*args: str) -> subprocess.CompletedProcess:
+def _compose(
+    *args: str, env: Optional[dict[str, str]] = None
+) -> subprocess.CompletedProcess:
+    full_env = os.environ.copy()
+    if env:
+        full_env.update(env)
     return subprocess.run(
         ["docker", "compose", "-f", str(_COMPOSE_FILE), *args],
         cwd=str(_PROJECT_ROOT),
         capture_output=True,
         text=True,
+        env=full_env,
     )
+
+
+def _docker_linux_arch() -> str:
+    res = subprocess.run(
+        ["docker", "info", "--format", "{{.Architecture}}"],
+        capture_output=True,
+        text=True,
+    )
+    arch = res.stdout.strip().lower() if res.returncode == 0 else ""
+    if not arch:
+        arch = platform.machine().lower()
+    if arch in ("aarch64", "arm64"):
+        return "arm64"
+    return "amd64"
+
+
+def _maybe_prebuild_linux_binary() -> dict[str, str]:
+    """Cross-compile the static Linux binary on the host when Go is available.
+
+    Avoids compiling Go inside a resource-constrained Colima VM while still
+    packaging the binary into the exact alpine:3.25 runtime image.
+    """
+    if os.environ.get("APP_DOCKERFILE") or os.environ.get("API_DOCKERFILE"):
+        return {}
+    if not shutil.which("go"):
+        return {}
+
+    out_path = _PROJECT_ROOT / ".build" / "atbatwatch"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    build_env = os.environ.copy()
+    build_env.update(
+        {
+            "CGO_ENABLED": "0",
+            "GOOS": "linux",
+            "GOARCH": _docker_linux_arch(),
+        }
+    )
+    res = subprocess.run(
+        [
+            "go",
+            "build",
+            "-trimpath",
+            "-ldflags=-s -w",
+            "-o",
+            str(out_path),
+            "./cmd/atbatwatch",
+        ],
+        cwd=str(_PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        env=build_env,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"host go cross-compile failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    return {
+        "APP_BUILD_CONTEXT": ".build",
+        "APP_DOCKERFILE": str(_PROJECT_ROOT / "docker" / "app.prebuilt.Dockerfile"),
+    }
 
 
 def _api_is_up() -> bool:
@@ -64,7 +136,8 @@ def stack():
     started_here = False
     if not _api_is_up():
         started_here = True
-        result = _compose("up", "-d", "--build", "--wait")
+        compose_env = _maybe_prebuild_linux_binary()
+        result = _compose("up", "-d", "--build", "--wait", env=compose_env)
         if result.returncode != 0:
             raise RuntimeError(
                 f"docker compose up failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
@@ -74,6 +147,23 @@ def stack():
 
     if started_here:
         _compose("down", "-v")
+
+
+@pytest.fixture(scope="session")
+def worker_container(stack) -> str:
+    """Container ID of the long-lived `worker` container for fast `docker exec`."""
+    res = _compose("ps", "-q", "worker")
+    cid = res.stdout.strip()
+    if not cid:
+        up = _compose("up", "-d", "--no-build", "worker")
+        if up.returncode != 0:
+            raise RuntimeError(
+                f"failed to start worker container:\nSTDOUT:\n{up.stdout}\nSTDERR:\n{up.stderr}"
+            )
+        cid = _compose("ps", "-q", "worker").stdout.strip()
+    if not cid:
+        raise RuntimeError("worker container is not running")
+    return cid
 
 
 # ---------------------------------------------------------------------------
@@ -208,31 +298,35 @@ def webhook_capture(stack) -> Generator[WebhookCaptureClient, None, None]:
 
 
 @pytest.fixture
-def run_worker(stack):
-    """Run an atbatwatch worker subcommand once via docker compose run --rm.
+def run_worker(worker_container):
+    """Run an atbatwatch worker subcommand once via `docker exec` in the idle worker container.
 
     Usage::
 
         run_worker("poller", "poll-once")
         run_worker("fanout", "fanout-once")
         run_worker("delivery", "delivery-once")
+        run_worker("poller", "parse-diff-patch", "/fixtures/...", "--start-timecode", tc)
     """
 
-    def _run(service: str, cmd: str) -> subprocess.CompletedProcess:
+    def _run(
+        service: str,
+        cmd: str,
+        *extra_args: str,
+        env: Optional[dict[str, str]] = None,
+    ) -> subprocess.CompletedProcess:
+        env_args: list[str] = []
+        for k, v in (env or {}).items():
+            env_args += ["-e", f"{k}={v}"]
         result = subprocess.run(
             [
                 "docker",
-                "compose",
-                "-f",
-                str(_COMPOSE_FILE),
-                "--profile",
-                "workers",
-                "run",
-                "--rm",
-                "-T",
-                service,
+                "exec",
+                *env_args,
+                worker_container,
                 "atbatwatch",
                 cmd,
+                *extra_args,
             ],
             cwd=str(_PROJECT_ROOT),
             capture_output=True,
@@ -246,6 +340,72 @@ def run_worker(stack):
         return result
 
     return _run
+
+
+@pytest.fixture
+def start_worker(worker_container):
+    """Context manager to run a long-lived worker command inside the worker container.
+
+    Starts the command via `docker exec`, reads its container PID so the caller
+    knows the process is live, and stops it cleanly with SIGTERM on exit.
+    """
+
+    @contextmanager
+    def _start(cmd: str, env: Optional[dict[str, str]] = None):
+        env_args: list[str] = []
+        for k, v in (env or {}).items():
+            env_args += ["-e", f"{k}={v}"]
+        shell_cmd = f"echo $$; exec atbatwatch {shlex.quote(cmd)} >/dev/null 2>&1"
+        proc = subprocess.Popen(
+            [
+                "docker",
+                "exec",
+                *env_args,
+                worker_container,
+                "/bin/sh",
+                "-c",
+                shell_cmd,
+            ],
+            cwd=str(_PROJECT_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        remote_pid = ""
+        try:
+            assert proc.stdout is not None
+            remote_pid = proc.stdout.readline().strip()
+            proc.stdout.close()
+            yield proc
+        finally:
+            if remote_pid.isdigit():
+                subprocess.run(
+                    ["docker", "exec", worker_container, "kill", "-TERM", remote_pid],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                if remote_pid.isdigit():
+                    subprocess.run(
+                        [
+                            "docker",
+                            "exec",
+                            worker_container,
+                            "kill",
+                            "-KILL",
+                            remote_pid,
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                proc.kill()
+                proc.wait()
+
+    return _start
 
 
 # ---------------------------------------------------------------------------

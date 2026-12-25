@@ -243,6 +243,20 @@ func pollOnce() {
 	}
 }
 
+func pollInterval() time.Duration {
+	if s := os.Getenv("POLL_INTERVAL_MS"); s != "" {
+		if ms, err := strconv.Atoi(s); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	if s := os.Getenv("POLL_INTERVAL_SECONDS"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 10 * time.Second
+}
+
 func runPoller() {
 	metrics.StartServer()
 
@@ -252,16 +266,9 @@ func runPoller() {
 	rdb := connectRedis()
 	defer rdb.Close()
 
-	interval := 10
-	if s := os.Getenv("POLL_INTERVAL_SECONDS"); s != "" {
-		if n, err := strconv.Atoi(s); err == nil {
-			interval = n
-		}
-	}
-
-	normalInterval := time.Duration(interval) * time.Second
+	normalInterval := pollInterval()
 	timecodes := make(map[int]string)
-	log.Printf("Poller started. Polling every %ds.", interval)
+	log.Printf("Poller started. Polling every %s.", normalInterval)
 	for {
 		nextStart, hasLive, err := pollIteration(ctx, mlbBaseURL(), rdb, timecodes)
 		if ctx.Err() != nil {

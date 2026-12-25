@@ -416,6 +416,11 @@ func runFanout() error {
 	ticker := time.NewTicker(reclaimInterval)
 	defer ticker.Stop()
 
+	readBlock := 5 * time.Second
+	if reclaimInterval < readBlock {
+		readBlock = reclaimInterval
+	}
+
 	log.Printf("Fanout worker started (consumer=%s).", consumer)
 
 	for {
@@ -437,7 +442,7 @@ func runFanout() error {
 			Consumer: consumer,
 			Streams:  []string{transitionsStream, ">"},
 			Count:    10,
-			Block:    5 * time.Second,
+			Block:    readBlock,
 		}).Result()
 		if err != nil {
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {

@@ -186,13 +186,16 @@ func TestAPNsClientInvalidatesExpiredProviderToken(t *testing.T) {
 		t.Fatal("apns.NewFromEnv returned nil client")
 	}
 
+	fakeNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	client.Now = func() time.Time { return fakeNow }
+
 	const deviceToken = "tok/with spaces"
 	if err := client.Send(context.Background(), deviceToken, "AT BAT", "https://www.mlb.com/tv/g1"); err == nil {
 		t.Fatal("first Send expected 403 ExpiredProviderToken error, got nil")
 	}
 
-	// Wait past JWT iat 1-second resolution so the freshly minted token differs.
-	time.Sleep(1100 * time.Millisecond)
+	// Advance past JWT iat 1-second resolution so the freshly minted token differs.
+	fakeNow = fakeNow.Add(2 * time.Second)
 
 	if err := client.Send(context.Background(), deviceToken, "AT BAT", "https://www.mlb.com/tv/g1"); err != nil {
 		t.Fatalf("second Send unexpected error: %v", err)

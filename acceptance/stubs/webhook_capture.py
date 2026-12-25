@@ -5,12 +5,15 @@ can assert on them.
 """
 
 import asyncio
+import os
 import time
 from typing import Optional
 
 from fastapi import FastAPI, Request, Response
 
 app = FastAPI()
+
+_SLOW_WEBHOOK_DELAY_S = float(os.environ.get("SLOW_WEBHOOK_DELAY_S", "0.4"))
 
 _captured: list[dict] = []
 _attempts: dict[str, int] = {}
@@ -34,7 +37,7 @@ async def capture(webhook_id: str, request: Request):
     elif webhook_id.startswith("dead-"):
         status = 404
     elif webhook_id.startswith("slow-"):
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(_SLOW_WEBHOOK_DELAY_S)
         status = 200
     else:
         status = 200

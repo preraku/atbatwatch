@@ -6,13 +6,11 @@ imports.
 """
 
 import json
-import subprocess
 import time
-import uuid
 
 import httpx
 
-from acceptance.conftest import _COMPOSE_FILE, _PROJECT_ROOT, MLB_STUB_BASE_URL
+from acceptance.conftest import MLB_STUB_BASE_URL
 
 _GAME_PK = 823475
 _SCHEDULE_PATH = "schedule/schedule_823475_live.json"
@@ -39,64 +37,12 @@ def _live_feed_json(timestamp: str, batter_id: int, batter_name: str) -> str:
     )
 
 
-def _start_poller(env: dict[str, str] | None = None) -> tuple[subprocess.Popen, str]:
-    env_args: list[str] = []
-    for k, v in (env or {}).items():
-        env_args += ["-e", f"{k}={v}"]
-    container_name = f"atbatwatch-test-poller-{uuid.uuid4().hex[:8]}"
-
-    proc = subprocess.Popen(
-        [
-            "docker",
-            "compose",
-            "-f",
-            str(_COMPOSE_FILE),
-            "--profile",
-            "workers",
-            "run",
-            "--rm",
-            "-T",
-            "--name",
-            container_name,
-            *env_args,
-            "poller",
-            "atbatwatch",
-            "run-poller",
-        ],
-        cwd=str(_PROJECT_ROOT),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return proc, container_name
-
-
-def _stop_proc(proc: subprocess.Popen, container_name: str) -> None:
-    subprocess.run(
-        ["docker", "stop", "-t", "5", container_name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    proc.terminate()
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-    subprocess.run(
-        ["docker", "rm", "-f", container_name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-
-
 def _stub_stats() -> dict:
     return httpx.get(f"{MLB_STUB_BASE_URL}/admin/stats", timeout=5).json()
 
 
 def test_diff_patch_advances_timecode_after_offense_change(
-    stack, mlb_stub, redis_client
+    stack, mlb_stub, redis_client, start_worker
 ):
     """After an offense diffPatch triggers a full live feed fetch (T2), subsequent
     diffPatch polls must send startTimecode=T2 (not stick at T1) and must not
@@ -141,16 +87,13 @@ def test_diff_patch_advances_timecode_after_offense_change(
         diff_patch_json_sequence=[patch_offense, patch_noop_t3],
     )
 
-    proc, container_name = _start_poller(env={"POLL_INTERVAL_SECONDS": "1"})
-    try:
-        deadline = time.monotonic() + 12.0
+    with start_worker("run-poller", env={"POLL_INTERVAL_MS": "50"}):
+        deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             stats = _stub_stats()
             if stats["diff_patch"] >= 3:
                 break
-            time.sleep(0.25)
-    finally:
-        _stop_proc(proc, container_name)
+            time.sleep(0.03)
 
     stats = _stub_stats()
     assert t2 in stats["diff_patch_timecodes"], (
@@ -161,7 +104,9 @@ def test_diff_patch_advances_timecode_after_offense_change(
     )
 
 
-async def test_poller_recovers_after_mlb_503_outage(stack, mlb_stub, redis_client):
+async def test_poller_recovers_after_mlb_503_outage(
+    stack, mlb_stub, redis_client, start_worker
+):
     """After transient MLB 503 schedule outages, the poller retries at the normal
     poll interval (does not sleep for hours) and emits transitions once recovered."""
     mlb_stub.configure(
@@ -171,17 +116,14 @@ async def test_poller_recovers_after_mlb_503_outage(stack, mlb_stub, redis_clien
         live_feed_path=_LIVE_FEED_PATH,
     )
 
-    proc, container_name = _start_poller(env={"POLL_INTERVAL_SECONDS": "1"})
-    try:
-        deadline = time.monotonic() + 12.0
+    with start_worker("run-poller", env={"POLL_INTERVAL_MS": "50"}):
+        deadline = time.monotonic() + 5.0
         messages = []
         while time.monotonic() < deadline:
             messages = await redis_client.xrange("events:transitions", "-", "+")
             if len(messages) >= 2:
                 break
-            time.sleep(0.25)
-    finally:
-        _stop_proc(proc, container_name)
+            time.sleep(0.03)
 
     assert len(messages) == 2, (
         f"Expected 2 transitions after 503 recovery, got {len(messages)}"

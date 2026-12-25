@@ -664,3 +664,34 @@ func TestIsGameInProgress(t *testing.T) {
 		})
 	}
 }
+
+func TestPollInterval(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		t.Setenv("POLL_INTERVAL_MS", "")
+		t.Setenv("POLL_INTERVAL_SECONDS", "")
+		if got := pollInterval(); got != 10*time.Second {
+			t.Fatalf("got %v, want 10s", got)
+		}
+	})
+	t.Run("seconds", func(t *testing.T) {
+		t.Setenv("POLL_INTERVAL_MS", "")
+		t.Setenv("POLL_INTERVAL_SECONDS", "3")
+		if got := pollInterval(); got != 3*time.Second {
+			t.Fatalf("got %v, want 3s", got)
+		}
+	})
+	t.Run("milliseconds override seconds", func(t *testing.T) {
+		t.Setenv("POLL_INTERVAL_MS", "50")
+		t.Setenv("POLL_INTERVAL_SECONDS", "3")
+		if got := pollInterval(); got != 50*time.Millisecond {
+			t.Fatalf("got %v, want 50ms", got)
+		}
+	})
+	t.Run("invalid values fall back", func(t *testing.T) {
+		t.Setenv("POLL_INTERVAL_MS", "-5")
+		t.Setenv("POLL_INTERVAL_SECONDS", "0")
+		if got := pollInterval(); got != 10*time.Second {
+			t.Fatalf("got %v, want 10s", got)
+		}
+	})
+}

@@ -32,13 +32,13 @@ import (
 )
 
 const (
-	jwtAlgorithm    = "HS256"
-	tokenExpireDays = 30
-	argon2Memory    = 65536
-	argon2Iters     = 2
-	argon2Threads   = 4
-	argon2KeyLen    = 32
-	argon2SaltLen   = 16
+	jwtAlgorithm        = "HS256"
+	tokenExpireDays     = 30
+	defaultArgon2Memory = 65536
+	defaultArgon2Iters  = 2
+	defaultArgon2Thread = 4
+	argon2KeyLen        = 32
+	argon2SaltLen       = 16
 )
 
 var (
@@ -48,6 +48,10 @@ var (
 	corsOrigins         []string
 	webhookAllowedHosts []string
 	dummyPasswordHash   string
+
+	argon2Memory  uint32 = defaultArgon2Memory
+	argon2Iters   uint32 = defaultArgon2Iters
+	argon2Threads uint8  = defaultArgon2Thread
 
 	argon2Sem = make(chan struct{}, 4)
 
@@ -191,6 +195,10 @@ func runAPI() error {
 			}
 		}
 	}
+
+	argon2Memory = envBoundedUint32("ARGON2_MEMORY_KB", defaultArgon2Memory, 64, 256*1024)
+	argon2Iters = envBoundedUint32("ARGON2_ITERS", defaultArgon2Iters, 1, 10)
+	argon2Threads = uint8(envBoundedUint32("ARGON2_THREADS", defaultArgon2Thread, 1, 16))
 
 	var err error
 	dummyPasswordHash, err = hashPassword("atbatwatch-dummy-password")
@@ -362,6 +370,18 @@ func writeError(w http.ResponseWriter, status int, detail string) {
 // ---------------------------------------------------------------------------
 // Argon2id password hashing (MCF format)
 // ---------------------------------------------------------------------------
+
+func envBoundedUint32(key string, def, minVal, maxVal uint32) uint32 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || uint32(v) < minVal || uint32(v) > maxVal {
+		return def
+	}
+	return uint32(v)
+}
 
 func hashPassword(password string) (string, error) {
 	salt := make([]byte, argon2SaltLen)

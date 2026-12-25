@@ -5,15 +5,10 @@ delivery using webhook_capture fault prefixes (flaky-, dead-, slow-).
 No atbatwatch imports.
 """
 
-import subprocess
 import time
 import uuid
 
-from acceptance.conftest import (
-    _COMPOSE_FILE,
-    _PROJECT_ROOT,
-    _WEBHOOK_CAPTURE_INTERNAL,
-)
+from acceptance.conftest import _WEBHOOK_CAPTURE_INTERNAL
 
 _GAME_PK = 823475
 _SCHEDULE_PATH = "schedule/schedule_823475_live.json"
@@ -51,60 +46,8 @@ async def _create_follower_with_webhook_id(http, webhook_id: str) -> str:
     return webhook_id
 
 
-def _start_delivery(env: dict[str, str] | None = None) -> tuple[subprocess.Popen, str]:
-    env_args: list[str] = []
-    for k, v in (env or {}).items():
-        env_args += ["-e", f"{k}={v}"]
-    container_name = f"atbatwatch-test-delivery-{uuid.uuid4().hex[:8]}"
-
-    proc = subprocess.Popen(
-        [
-            "docker",
-            "compose",
-            "-f",
-            str(_COMPOSE_FILE),
-            "--profile",
-            "workers",
-            "run",
-            "--rm",
-            "-T",
-            "--name",
-            container_name,
-            *env_args,
-            "delivery",
-            "atbatwatch",
-            "run-delivery",
-        ],
-        cwd=str(_PROJECT_ROOT),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return proc, container_name
-
-
-def _stop_proc(proc: subprocess.Popen, container_name: str) -> None:
-    subprocess.run(
-        ["docker", "stop", "-t", "5", container_name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    proc.terminate()
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-    subprocess.run(
-        ["docker", "rm", "-f", container_name],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-
-
 async def test_flaky_webhook_retried_automatically_without_restart(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker, start_worker
 ):
     """A 500 response on attempt 1 is automatically reclaimed and retried by
     run-delivery without restarting the worker, leaving 0 pending entries."""
@@ -115,14 +58,14 @@ async def test_flaky_webhook_retried_automatically_without_restart(
     run_worker("poller", "poll-once")
     run_worker("fanout", "fanout-once")
 
-    proc, container_name = _start_delivery(
+    with start_worker(
+        "run-delivery",
         env={
-            "PEL_MIN_IDLE_MS": "500",
-            "PEL_RECLAIM_INTERVAL_MS": "500",
-        }
-    )
-    try:
-        deadline = time.monotonic() + 8.0
+            "PEL_MIN_IDLE_MS": "100",
+            "PEL_RECLAIM_INTERVAL_MS": "100",
+        },
+    ):
+        deadline = time.monotonic() + 5.0
         captured: list[dict] = []
         pending_count = 1
         while time.monotonic() < deadline:
@@ -134,9 +77,7 @@ async def test_flaky_webhook_retried_automatically_without_restart(
                 pending_count = pending["pending"]
                 if pending_count == 0:
                     break
-            time.sleep(0.2)
-    finally:
-        _stop_proc(proc, container_name)
+            time.sleep(0.03)
 
     assert len(captured) == 2, (
         f"Expected 2 attempts for flaky webhook, got {len(captured)}"
@@ -185,8 +126,8 @@ async def test_permanent_404_webhook_not_retried_forever(
 async def test_slow_webhook_does_not_block_fast_follower(
     mlb_stub, redis_client, webhook_capture, db, http, run_worker
 ):
-    """Three slow webhooks (each sleeping 1.5s) are delivered concurrently so all
-    three finish within ~1s of each other (sequential would span >= 3.0s)."""
+    """Three slow webhooks (each sleeping 0.4s) are delivered concurrently so all
+    three finish within 0.3s of each other (sequential would span >= 0.8s)."""
     webhook_ids = [f"slow-{uuid.uuid4()}" for _ in range(3)]
     for wid in webhook_ids:
         await _create_follower_with_webhook_id(http, wid)
@@ -204,6 +145,6 @@ async def test_slow_webhook_does_not_block_fast_follower(
         timestamps.append(entries[0]["timestamp"])
 
     span = max(timestamps) - min(timestamps)
-    assert span < 1.0, (
-        f"Expected concurrent delivery of 3 slow (1.5s) webhooks (span < 1.0s), got {span:.2f}s"
+    assert span < 0.3, (
+        f"Expected concurrent delivery of 3 slow (0.4s) webhooks (span < 0.3s), got {span:.2f}s"
     )

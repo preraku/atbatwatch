@@ -11,7 +11,10 @@ go build ./... && go vet ./...
 uv sync --group dev
 uv run ruff check acceptance/ && uv run ruff format --check acceptance/
 
-# Acceptance tests (requires Docker stack — see below)
+# Acceptance tests (100% Docker — auto-cross-compiles Linux binary, builds/starts/stops stack)
+uv run pytest acceptance/ -v
+
+# Or keep the stack running across repeated test runs:
 docker compose -f docker-compose.acceptance.yml up -d --build --wait
 uv run pytest acceptance/ -v
 docker compose -f docker-compose.acceptance.yml down -v
@@ -43,15 +46,21 @@ In production all four run as separate Docker Compose services.
 
 ## Acceptance test suite
 
-`acceptance/` holds the rewrite-safe contract suite (Phases 1–5, tagged `acceptance-suite-v1`). It tests only external surfaces — HTTP, Redis, Postgres, outbound webhooks — so the same suite runs unchanged against the future Go rewrite. To run it, start the acceptance stack first, then run pytest:
+`acceptance/` holds the rewrite-safe contract suite (Phases 1–5, tagged `acceptance-suite-v1`). It tests only external surfaces — HTTP, Redis, Postgres, outbound webhooks — so the same suite runs unchanged against future rewrites.
+
+Just run pytest directly — the session `stack` fixture cross-compiles the Linux Go binary on the host (using `docker/app.prebuilt.Dockerfile`), starts the Docker stack (including an idle `worker` container driven via `docker exec`), runs all tests, and tears down cleanly:
 
 ```bash
-docker compose -f docker-compose.acceptance.yml up -d --build --wait
-# Workers (poller/fanout/delivery) are in the "workers" profile and are NOT built by the above.
-# After changing worker code, rebuild them explicitly before running tests:
-docker compose -f docker-compose.acceptance.yml --profile workers build poller fanout delivery
 uv run pytest acceptance/ -v
-docker compose -f docker-compose.acceptance.yml down -v   # wipe state between full re-runs
+```
+
+To keep the stack warm across iterative runs (rebuilding `api`/`worker` after Go changes):
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o .build/atbatwatch ./cmd/atbatwatch
+APP_BUILD_CONTEXT=.build APP_DOCKERFILE=../docker/app.prebuilt.Dockerfile docker compose -f docker-compose.acceptance.yml up -d --build --wait
+uv run pytest acceptance/ -v
+docker compose -f docker-compose.acceptance.yml down -v   # wipe state when done
 ```
 
 See `docs/testing_strategy.md` for the wire contracts the suite pins and `docs/testing_strategy_handoff.md` for the full build plan.

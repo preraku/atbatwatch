@@ -6,46 +6,26 @@ installed CLI as a subprocess.
 """
 
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
 
-_FIXTURES_ROOT = Path(__file__).parent.parent.parent / "fixtures" / "diff_patch"
-
-
 _PROJECT_ROOT = Path(__file__).parent.parent.parent
-_COMPOSE_FILE = _PROJECT_ROOT / "docker-compose.acceptance.yml"
+_FIXTURES_ROOT = _PROJECT_ROOT / "fixtures" / "diff_patch"
 
 
-def _run_parser(patch_path: Path, start_timecode: str) -> dict:
-    """Run `atbatwatch parse-diff-patch` via the Go poller container and return parsed JSON."""
+def _run_parser(run_worker, patch_path: Path, start_timecode: str) -> dict:
+    """Run `atbatwatch parse-diff-patch` in the worker container and return parsed JSON."""
     # Map host fixture path to the /fixtures volume mount inside the container
     rel = patch_path.relative_to(_PROJECT_ROOT / "fixtures")
     container_path = f"/fixtures/{rel}"
 
-    result = subprocess.run(
-        [
-            "docker",
-            "compose",
-            "-f",
-            str(_COMPOSE_FILE),
-            "run",
-            "--rm",
-            "-T",
-            "poller",
-            "atbatwatch",
-            "parse-diff-patch",
-            container_path,
-            "--start-timecode",
-            start_timecode,
-        ],
-        capture_output=True,
-        text=True,
-        cwd=str(_PROJECT_ROOT),
-    )
-    assert result.returncode == 0, (
-        f"parse-diff-patch exited {result.returncode}:\n{result.stderr}"
+    result = run_worker(
+        "poller",
+        "parse-diff-patch",
+        container_path,
+        "--start-timecode",
+        start_timecode,
     )
     return json.loads(result.stdout.strip())
 
@@ -82,11 +62,11 @@ _CASES = [
     _CASES,
     ids=[f"{g}/{p}" for g, p, _, _ in _CASES],
 )
-def test_parse_diff_patch(game_pk, patch_file, start_timecode, shape):
+def test_parse_diff_patch(run_worker, game_pk, patch_file, start_timecode, shape):
     patch_path = _FIXTURES_ROOT / game_pk / patch_file
     assert patch_path.exists(), f"fixture not found: {patch_path}"
 
-    out = _run_parser(patch_path, start_timecode)
+    out = _run_parser(run_worker, patch_path, start_timecode)
 
     assert "full_response" in out
     assert "new_timecode" in out

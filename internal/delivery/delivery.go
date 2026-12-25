@@ -662,6 +662,11 @@ func runDelivery() error {
 	ticker := time.NewTicker(reclaimInterval)
 	defer ticker.Stop()
 
+	readBlock := 5 * time.Second
+	if reclaimInterval < readBlock {
+		readBlock = reclaimInterval
+	}
+
 	log.Printf("Delivery worker started (consumer=%s, concurrency=%d).", consumer, concurrency)
 
 	for {
@@ -683,7 +688,7 @@ func runDelivery() error {
 			Consumer: consumer,
 			Streams:  []string{deliveriesStream, ">"},
 			Count:    50,
-			Block:    5 * time.Second,
+			Block:    readBlock,
 		}).Result()
 		if err != nil {
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {

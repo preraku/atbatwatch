@@ -38,6 +38,7 @@ type Client struct {
 	teamID  string
 	key     *ecdsa.PrivateKey
 	http    *http.Client
+	Now     func() time.Time
 
 	mu        sync.Mutex
 	bearerTok string
@@ -110,15 +111,22 @@ func parseP8(pemBytes []byte) (*ecdsa.PrivateKey, error) {
 	return key, nil
 }
 
+func (c *Client) currentTime() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
 // bearer returns a cached provider JWT, re-signing when it approaches the
 // 20–60 minute validity window APNs enforces.
 func (c *Client) bearer() (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.bearerTok != "" && time.Since(c.issuedAt) < 40*time.Minute {
+	now := c.currentTime()
+	if c.bearerTok != "" && now.Sub(c.issuedAt) < 40*time.Minute {
 		return c.bearerTok, nil
 	}
-	now := time.Now()
 	tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
 		"iss": c.teamID,
 		"iat": now.Unix(),

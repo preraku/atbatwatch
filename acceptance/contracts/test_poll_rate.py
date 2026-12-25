@@ -10,14 +10,12 @@ No atbatwatch imports; safe for a future rewrite.
 """
 
 import json
-import subprocess
 import time
-import uuid
 from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from acceptance.conftest import _COMPOSE_FILE, _PROJECT_ROOT, MLB_STUB_BASE_URL
+from acceptance.conftest import MLB_STUB_BASE_URL
 
 # Game PK and live fixtures shared with e2e tests
 _LIVE_GAME_PK = 823475
@@ -25,10 +23,10 @@ _LIVE_SCHEDULE_PATH = "schedule/schedule_823475_live.json"
 _LIVE_FEED_PATH = "live_feed/in_progress_game_823475.json"
 
 # How long to let the poller loop run per test (seconds)
-_RUN_SECONDS = 8
+_RUN_SECONDS = 0.9
 
-# Poll interval injected into the poller container for rate tests
-_FAST_INTERVAL = "1"
+# Poll interval injected into the poller container for rate tests (milliseconds)
+_FAST_INTERVAL_MS = "100"
 
 
 def _schedule_json(games: list[dict]) -> str:
@@ -63,57 +61,10 @@ def _future_game(minutes_from_now: int, status: str = "Scheduled") -> dict:
     }
 
 
-def _run_poller(seconds: int, env: dict | None = None) -> None:
-    """Start the poller loop in the background, let it run for `seconds`, then stop it."""
-    env_args: list[str] = []
-    for k, v in (env or {}).items():
-        env_args += ["-e", f"{k}={v}"]
-    container_name = f"atbatwatch-test-poller-{uuid.uuid4().hex[:8]}"
-
-    cmd = [
-        "docker",
-        "compose",
-        "-f",
-        str(_COMPOSE_FILE),
-        "--profile",
-        "workers",
-        "run",
-        "--rm",
-        "-T",
-        "--name",
-        container_name,
-        *env_args,
-        "poller",
-        "atbatwatch",
-        "run-poller",
-    ]
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(_PROJECT_ROOT),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
+def _run_poller(start_worker, seconds: float, env: dict | None = None) -> None:
+    """Start the poller loop in the worker container, let it run for `seconds`, then stop it."""
+    with start_worker("run-poller", env=env):
         time.sleep(seconds)
-    finally:
-        subprocess.run(
-            ["docker", "stop", "-t", "5", container_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        subprocess.run(
-            ["docker", "rm", "-f", container_name],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
 
 
 def _stub_stats() -> dict:
@@ -125,10 +76,10 @@ def _stub_stats() -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_idle_day_low_schedule_call_rate(stack, mlb_stub):
+def test_idle_day_low_schedule_call_rate(stack, mlb_stub, start_worker):
     """When no games are live and none are imminent, the schedule endpoint is
     called only for the initial look-ahead (today + tomorrow), then the poller
-    sleeps for up to 2 hours.  In an 8-second window it must make at most 3
+    sleeps for up to 2 hours.  In a 0.9s window it must make at most 3
     schedule calls total."""
     # All terminal games — nothing to wake up for today or tomorrow.
     mlb_stub.configure(
@@ -137,7 +88,7 @@ def test_idle_day_low_schedule_call_rate(stack, mlb_stub):
         )
     )
 
-    _run_poller(_RUN_SECONDS, env={"POLL_INTERVAL_SECONDS": _FAST_INTERVAL})
+    _run_poller(start_worker, _RUN_SECONDS, env={"POLL_INTERVAL_MS": _FAST_INTERVAL_MS})
 
     calls = _stub_stats()["schedule"]
     assert calls <= 3, (
@@ -146,17 +97,15 @@ def test_idle_day_low_schedule_call_rate(stack, mlb_stub):
     )
 
 
-def test_future_game_long_sleep(stack, mlb_stub):
+def test_future_game_long_sleep(stack, mlb_stub, start_worker):
     """When the next game is 60 minutes away, the poller should sleep ~45 minutes
     (60min - 15min lead = 45min > imminentWindow of 30min), so it makes only the
-    initial schedule call(s) and does not re-poll within the 8-second test window.
-    Using 60min (not 45min) gives a 15-minute margin above the imminentWindow
-    boundary so Docker startup time (~5s) cannot tip us into the normal-rate path."""
+    initial schedule call(s) and does not re-poll within the test window."""
     mlb_stub.configure(
         schedule_json=_schedule_json([_future_game(minutes_from_now=60)])
     )
 
-    _run_poller(_RUN_SECONDS, env={"POLL_INTERVAL_SECONDS": _FAST_INTERVAL})
+    _run_poller(start_worker, _RUN_SECONDS, env={"POLL_INTERVAL_MS": _FAST_INTERVAL_MS})
 
     calls = _stub_stats()["schedule"]
     assert calls <= 3, (
@@ -165,20 +114,19 @@ def test_future_game_long_sleep(stack, mlb_stub):
     )
 
 
-def test_live_game_normal_poll_rate(stack, mlb_stub):
+def test_live_game_normal_poll_rate(stack, mlb_stub, start_worker):
     """When a game is live, the poller must poll at roughly the normal interval.
-    With POLL_INTERVAL_SECONDS=1 and an 8-second window we expect ≥5 schedule
-    calls (allowing for startup and shutdown overhead)."""
+    With POLL_INTERVAL_MS=100 and a 0.9s window we expect ≥5 schedule calls."""
     mlb_stub.configure(
         schedule_path=_LIVE_SCHEDULE_PATH,
         game_pk=_LIVE_GAME_PK,
         live_feed_path=_LIVE_FEED_PATH,
     )
 
-    _run_poller(_RUN_SECONDS, env={"POLL_INTERVAL_SECONDS": _FAST_INTERVAL})
+    _run_poller(start_worker, _RUN_SECONDS, env={"POLL_INTERVAL_MS": _FAST_INTERVAL_MS})
 
     calls = _stub_stats()["schedule"]
     assert calls >= 5, (
-        f"Expected ≥5 schedule calls during live game (interval=1s, window=8s), got {calls}. "
+        f"Expected ≥5 schedule calls during live game (interval=100ms, window=0.9s), got {calls}. "
         "Poller may be sleeping too long during live games."
     )

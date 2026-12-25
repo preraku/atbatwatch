@@ -5,28 +5,40 @@ services:
       POSTGRES_USER: atbatwatch
       POSTGRES_PASSWORD: atbatwatch_test
       POSTGRES_DB: atbatwatch
+    command:
+      [
+        "postgres",
+        "-c",
+        "fsync=off",
+        "-c",
+        "synchronous_commit=off",
+        "-c",
+        "full_page_writes=off",
+      ]
+    tmpfs:
+      - /var/lib/postgresql/data
     ports:
       - "127.0.0.1:5433:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U atbatwatch"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+      interval: 500ms
+      timeout: 2s
+      retries: 40
       start_period: 5s
-      start_interval: 500ms
+      start_interval: 250ms
 
   redis:
     image: redis:7-alpine
     ports:
       - "127.0.0.1:6380:6379"
-    command: redis-server --loglevel warning
+    command: redis-server --save "" --appendonly no --loglevel warning
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+      interval: 500ms
+      timeout: 2s
+      retries: 40
       start_period: 5s
-      start_interval: 500ms
+      start_interval: 250ms
 
   migrate:
     build:
@@ -65,11 +77,11 @@ services:
           "-c",
           "import urllib.request; urllib.request.urlopen('http://localhost:9001/health')",
         ]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+      interval: 500ms
+      timeout: 2s
+      retries: 40
       start_period: 5s
-      start_interval: 500ms
+      start_interval: 250ms
 
   webhook-capture:
     build:
@@ -94,17 +106,17 @@ services:
           "-c",
           "import urllib.request; urllib.request.urlopen('http://localhost:9002/health')",
         ]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+      interval: 500ms
+      timeout: 2s
+      retries: 40
       start_period: 5s
-      start_interval: 500ms
+      start_interval: 250ms
 
   api:
     image: atbatwatch-app:latest
     build:
-      context: .
-      dockerfile: ${API_DOCKERFILE:-docker/app.Dockerfile}
+      context: ${APP_BUILD_CONTEXT:-.}
+      dockerfile: ${APP_DOCKERFILE:-${API_DOCKERFILE:-docker/app.Dockerfile}}
     command: ["atbatwatch", "run-api"]
     environment:
       DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
@@ -113,6 +125,9 @@ services:
       JWT_SECRET: acceptance-test-secret-do-not-use-in-prod
       CORS_ORIGIN: http://localhost:8001
       WEBHOOK_ALLOWED_HOSTS: "webhook-capture,x.invalid"
+      ARGON2_MEMORY_KB: "1024"
+      ARGON2_ITERS: "1"
+      ARGON2_THREADS: "1"
     ports:
       - "127.0.0.1:8001:8000"
     depends_on:
@@ -124,18 +139,47 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8000/docs"]
-      interval: 5s
-      timeout: 10s
-      retries: 12
-      start_period: 10s
-      start_interval: 500ms
+      interval: 500ms
+      timeout: 2s
+      retries: 40
+      start_period: 5s
+      start_interval: 250ms
 
-  # Worker services — not started by `up`; tests drive them via `docker compose run --rm`.
+  # Idle worker container sharing atbatwatch-app:latest; acceptance tests run
+  # one-shot and loop commands inside it via `docker exec` instead of spawning
+  # a fresh container per invocation.
+  worker:
+    image: atbatwatch-app:latest
+    init: true
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["exec sleep infinity"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
+      REDIS_URL: redis://redis:6379/0
+      MLB_API_BASE_URL: http://mlb-stub:9001
+      JWT_SECRET: acceptance-test-secret-do-not-use-in-prod
+      ATBATWATCH_FIXED_NOW: ""
+      APNS_BASE_URL: http://webhook-capture:9002
+      APNS_KEY_PATH: /apns_test_key.p8
+      APNS_KEY_ID: TESTKEY123
+      APNS_TEAM_ID: TESTTEAM12
+      APNS_TOPIC: com.prerak.upadhyaya.AtBatWatch
+    volumes:
+      - ./fixtures:/fixtures:ro
+      - ./fixtures/apns_test_key.p8:/apns_test_key.p8:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Profiled worker services — kept for manual `docker compose run` usage;
+  # acceptance tests default to `docker exec` on the idle `worker` container.
   poller:
     image: atbatwatch-app:latest
     build:
-      context: .
-      dockerfile: ${POLLER_DOCKERFILE:-docker/app.Dockerfile}
+      context: ${APP_BUILD_CONTEXT:-.}
+      dockerfile: ${APP_DOCKERFILE:-${POLLER_DOCKERFILE:-docker/app.Dockerfile}}
     environment:
       DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
       REDIS_URL: redis://redis:6379/0
@@ -154,8 +198,8 @@ services:
   fanout:
     image: atbatwatch-app:latest
     build:
-      context: .
-      dockerfile: ${FANOUT_DOCKERFILE:-docker/app.Dockerfile}
+      context: ${APP_BUILD_CONTEXT:-.}
+      dockerfile: ${APP_DOCKERFILE:-${FANOUT_DOCKERFILE:-docker/app.Dockerfile}}
     environment:
       DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
       REDIS_URL: redis://redis:6379/0
@@ -172,8 +216,8 @@ services:
   delivery:
     image: atbatwatch-app:latest
     build:
-      context: .
-      dockerfile: ${DELIVERY_DOCKERFILE:-docker/app.Dockerfile}
+      context: ${APP_BUILD_CONTEXT:-.}
+      dockerfile: ${APP_DOCKERFILE:-${DELIVERY_DOCKERFILE:-docker/app.Dockerfile}}
     environment:
       DATABASE_URL: postgresql+asyncpg://atbatwatch:atbatwatch_test@postgres:5432/atbatwatch
       REDIS_URL: redis://redis:6379/0
