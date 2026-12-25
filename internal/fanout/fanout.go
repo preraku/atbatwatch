@@ -1,3 +1,4 @@
+// Package fanout consumes MLB transition events and enqueues per-user delivery jobs.
 package fanout
 
 import (
