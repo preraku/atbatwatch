@@ -1,3 +1,4 @@
+// Command atbatwatch runs the AtBatWatch API server and background workers.
 package main
 
 import (
