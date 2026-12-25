@@ -12,6 +12,7 @@ No atbatwatch imports; safe for a future rewrite.
 import json
 import subprocess
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -67,6 +68,7 @@ def _run_poller(seconds: int, env: dict | None = None) -> None:
     env_args: list[str] = []
     for k, v in (env or {}).items():
         env_args += ["-e", f"{k}={v}"]
+    container_name = f"atbatwatch-test-poller-{uuid.uuid4().hex[:8]}"
 
     cmd = [
         "docker",
@@ -78,6 +80,8 @@ def _run_poller(seconds: int, env: dict | None = None) -> None:
         "run",
         "--rm",
         "-T",
+        "--name",
+        container_name,
         *env_args,
         "poller",
         "atbatwatch",
@@ -89,13 +93,27 @@ def _run_poller(seconds: int, env: dict | None = None) -> None:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    time.sleep(seconds)
-    proc.terminate()
     try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+        time.sleep(seconds)
+    finally:
+        subprocess.run(
+            ["docker", "stop", "-t", "5", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        subprocess.run(
+            ["docker", "rm", "-f", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
 
 
 def _stub_stats() -> dict:

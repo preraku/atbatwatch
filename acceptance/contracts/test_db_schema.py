@@ -166,3 +166,18 @@ async def test_notification_log_status_is_set_after_delivery(db):
         user_id,
     )
     assert status == "sent"
+
+
+async def test_notification_log_on_deck_lookup_index_exists(db):
+    """Index supporting on-deck lookup exists on notification_log."""
+    row = await db.fetchrow(
+        "SELECT indexname, indexdef FROM pg_indexes "
+        "WHERE schemaname = 'public' AND tablename = 'notification_log' "
+        "AND indexname = 'ix_notification_log_user_player_game_state'"
+    )
+    assert row is not None, (
+        "Expected index ix_notification_log_user_player_game_state on notification_log"
+    )
+    assert "(user_id, player_id, game_id, state)" in row["indexdef"], (
+        f"Unexpected index definition: {row['indexdef']}"
+    )

@@ -1,6 +1,7 @@
 package poller
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -9,8 +10,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -21,8 +25,11 @@ import (
 )
 
 const (
-	transitionsStream = "events:transitions"
-	gameStateTTL      = 86400 // 24 hours
+	transitionsStream      = "events:transitions"
+	transitionsMaxLen      = 10000
+	gameStateTTL           = 86400 // 24 hours
+	maxConcurrentGamePolls = 8
+	maxErrorBodyDrain      = 4096
 )
 
 var (
@@ -187,7 +194,6 @@ func parseDiffPatchBody(body any, startTimecode string) (map[string]any, string,
 			if path, ok := op["path"].(string); ok && path == "/metaData/timeStamp" {
 				if val, ok := op["value"].(string); ok {
 					newTS = val
-					break
 				}
 			}
 		}
@@ -240,7 +246,9 @@ func pollOnce() {
 func runPoller() {
 	metrics.StartServer()
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	rdb := connectRedis()
 	defer rdb.Close()
 
@@ -256,14 +264,28 @@ func runPoller() {
 	log.Printf("Poller started. Polling every %ds.", interval)
 	for {
 		nextStart, hasLive, err := pollIteration(ctx, mlbBaseURL(), rdb, timecodes)
+		if ctx.Err() != nil {
+			log.Println("Poller shutting down.")
+			return
+		}
+		var sleepDur time.Duration
 		if err != nil {
 			log.Printf("Poller error: %v", err)
+			sleepDur = normalInterval
+		} else {
+			sleepDur = adaptiveSleep(nextStart, hasLive, normalInterval)
+			if sleepDur > normalInterval {
+				log.Printf("Poller: no live games. Sleeping %s.", sleepDur.Round(time.Second))
+			}
 		}
-		sleepDur := adaptiveSleep(nextStart, hasLive, normalInterval)
-		if sleepDur > normalInterval {
-			log.Printf("Poller: no live games. Sleeping %s.", sleepDur.Round(time.Second))
+		timer := time.NewTimer(sleepDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			log.Println("Poller shutting down.")
+			return
+		case <-timer.C:
 		}
-		time.Sleep(sleepDur)
 	}
 }
 
@@ -281,7 +303,90 @@ type GameInfo struct {
 	GameTime     time.Time
 }
 
-var mlbHTTPClient = &http.Client{Timeout: 15 * time.Second}
+type scheduleResponse struct {
+	Dates []struct {
+		Games []struct {
+			GamePK   int    `json:"gamePk"`
+			GameDate string `json:"gameDate"`
+			Status   struct {
+				AbstractGameState string `json:"abstractGameState"`
+			} `json:"status"`
+			Teams struct {
+				Home struct {
+					Team struct {
+						ID   int    `json:"id"`
+						Name string `json:"name"`
+					} `json:"team"`
+				} `json:"home"`
+				Away struct {
+					Team struct {
+						ID   int    `json:"id"`
+						Name string `json:"name"`
+					} `json:"team"`
+				} `json:"away"`
+			} `json:"teams"`
+		} `json:"games"`
+	} `json:"dates"`
+}
+
+type liveFeedPlayer struct {
+	ID       int    `json:"id"`
+	FullName string `json:"fullName"`
+}
+
+type liveFeedResponse struct {
+	MetaData struct {
+		TimeStamp string `json:"timeStamp"`
+	} `json:"metaData"`
+	GameData struct {
+		Status struct {
+			DetailedState string `json:"detailedState"`
+		} `json:"status"`
+	} `json:"gameData"`
+	LiveData struct {
+		Linescore struct {
+			CurrentInning int  `json:"currentInning"`
+			IsTopInning   bool `json:"isTopInning"`
+			Outs          int  `json:"outs"`
+			Offense       struct {
+				Batter *liveFeedPlayer `json:"batter"`
+				OnDeck *liveFeedPlayer `json:"onDeck"`
+			} `json:"offense"`
+		} `json:"linescore"`
+	} `json:"liveData"`
+}
+
+type diffOp struct {
+	Path  string          `json:"path"`
+	Value json.RawMessage `json:"value"`
+}
+
+type diffEnvelope struct {
+	Diff []diffOp `json:"diff"`
+}
+
+var mlbHTTPClient = &http.Client{
+	Timeout: 15 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        50,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
+func checkMLBStatus(endpoint string, resp *http.Response) error {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyDrain))
+		pollErrorsTotal.WithLabelValues(endpoint).Inc()
+		return fmt.Errorf("mlb %s returned HTTP %d", endpoint, resp.StatusCode)
+	}
+	return nil
+}
+
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxErrorBodyDrain))
+	_ = body.Close()
+}
 
 func mlbDo(endpoint string, req *http.Request) (*http.Response, error) {
 	start := time.Now()
@@ -302,53 +407,95 @@ func pollIteration(ctx context.Context, baseURL string, rdb *goredis.Client, tim
 		return nil, false, fmt.Errorf("get live games: %w", err)
 	}
 	if len(games) == 0 {
+		clear(timecodes)
 		return nextStart, false, nil
 	}
 
-	for _, game := range games {
-		var liveData map[string]any
-
-		if _, seen := timecodes[game.GamePK]; !seen {
-			// First poll: fetch full live feed
-			liveData, err = getLiveFeed(ctx, baseURL, game.GamePK)
-			if err != nil {
-				log.Printf("Poller error for game %d: %v", game.GamePK, err)
-				continue
-			}
-			if meta, ok := liveData["metaData"].(map[string]any); ok {
-				if ts, ok := meta["timeStamp"].(string); ok {
-					timecodes[game.GamePK] = ts
-				} else {
-					timecodes[game.GamePK] = ""
-				}
-			} else {
-				timecodes[game.GamePK] = ""
-			}
-		} else {
-			// Subsequent polls: fetch diffPatch
-			var newTS string
-			liveData, newTS, err = getDiffPatch(ctx, baseURL, game.GamePK, timecodes[game.GamePK])
-			if err != nil {
-				log.Printf("Poller error for game %d: %v", game.GamePK, err)
-				continue
-			}
-			timecodes[game.GamePK] = newTS
-			if liveData == nil {
-				continue // no offense change, nothing to process
-			}
-		}
-
-		n, err := processGame(ctx, rdb, game.GamePK, liveData, game)
-		if err != nil {
-			log.Printf("Poller error processing game %d: %v", game.GamePK, err)
-			pollErrorsTotal.WithLabelValues("process_game").Inc()
-			continue
-		}
-		if n > 0 {
-			log.Printf("Poller: game %d emitted %d transition(s).", game.GamePK, n)
-			transitionsEmittedTotal.Add(float64(n))
+	active := make(map[int]struct{}, len(games))
+	for _, g := range games {
+		active[g.GamePK] = struct{}{}
+	}
+	for pk := range timecodes {
+		if _, ok := active[pk]; !ok {
+			delete(timecodes, pk)
 		}
 	}
+
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, maxConcurrentGamePolls)
+	)
+
+pollLoop:
+	for _, game := range games {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			break pollLoop
+		case sem <- struct{}{}:
+		}
+
+		wg.Add(1)
+		go func(g GameInfo) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			if ctx.Err() != nil {
+				return
+			}
+
+			mu.Lock()
+			ts, seen := timecodes[g.GamePK]
+			mu.Unlock()
+
+			var (
+				liveData *liveFeedResponse
+				newTS    string
+				pollErr  error
+			)
+
+			if !seen {
+				// First poll: fetch full live feed
+				liveData, pollErr = getLiveFeed(ctx, baseURL, g.GamePK)
+				if pollErr != nil {
+					log.Printf("Poller error for game %d: %v", g.GamePK, pollErr)
+					return
+				}
+				mu.Lock()
+				timecodes[g.GamePK] = liveData.MetaData.TimeStamp
+				mu.Unlock()
+			} else {
+				// Subsequent polls: fetch diffPatch
+				liveData, newTS, pollErr = getDiffPatch(ctx, baseURL, g.GamePK, ts)
+				if pollErr != nil {
+					log.Printf("Poller error for game %d: %v", g.GamePK, pollErr)
+					return
+				}
+				mu.Lock()
+				timecodes[g.GamePK] = newTS
+				mu.Unlock()
+				if liveData == nil {
+					return // no offense change, nothing to process
+				}
+			}
+
+			n, procErr := processGame(ctx, rdb, g.GamePK, liveData, g)
+			if procErr != nil {
+				log.Printf("Poller error processing game %d: %v", g.GamePK, procErr)
+				pollErrorsTotal.WithLabelValues("process_game").Inc()
+				return
+			}
+			if n > 0 {
+				log.Printf("Poller: game %d emitted %d transition(s).", g.GamePK, n)
+				transitionsEmittedTotal.Add(float64(n))
+			}
+		}(game)
+	}
+
+	wg.Wait()
 	return nextStart, true, nil
 }
 
@@ -365,59 +512,41 @@ func getSchedule(ctx context.Context, baseURL string, gameDate string) ([]GameIn
 	q := req.URL.Query()
 	q.Set("sportId", "1")
 	q.Set("date", gameDate)
-	q.Set("hydrate", "team,linescore")
+	q.Set("hydrate", "team")
 	req.URL.RawQuery = q.Encode()
 
 	resp, err := mlbDo("schedule", req)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
+	if err := checkMLBStatus("schedule", resp); err != nil {
+		return nil, err
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
 
-	var data map[string]any
+	var data scheduleResponse
 	if err := json.Unmarshal(body, &data); err != nil {
 		return nil, err
 	}
 
 	var games []GameInfo
-	for _, dateEntry := range sliceOf(data["dates"]) {
-		de, ok := dateEntry.(map[string]any)
-		if !ok {
-			continue
-		}
-		for _, g := range sliceOf(de["games"]) {
-			gm, ok := g.(map[string]any)
-			if !ok {
-				continue
-			}
-			status, _ := gm["status"].(map[string]any)
-			abstractState, _ := status["abstractGameState"].(string)
-			teams, _ := gm["teams"].(map[string]any)
-			home, _ := teams["home"].(map[string]any)
-			away, _ := teams["away"].(map[string]any)
-			homeTeam, _ := home["team"].(map[string]any)
-			awayTeam, _ := away["team"].(map[string]any)
-
-			gamePKf, _ := gm["gamePk"].(float64)
-			homeID, _ := homeTeam["id"].(float64)
-			awayID, _ := awayTeam["id"].(float64)
-			gameDateStr, _ := gm["gameDate"].(string)
+	for _, de := range data.Dates {
+		for _, g := range de.Games {
 			var gt time.Time
-			if gameDateStr != "" {
-				gt, _ = time.Parse(time.RFC3339, gameDateStr)
+			if g.GameDate != "" {
+				gt, _ = time.Parse(time.RFC3339, g.GameDate)
 			}
-
 			games = append(games, GameInfo{
-				GamePK:       int(gamePKf),
-				HomeTeamID:   int(homeID),
-				HomeTeamName: str(homeTeam["name"]),
-				AwayTeamID:   int(awayID),
-				AwayTeamName: str(awayTeam["name"]),
-				Status:       abstractState,
+				GamePK:       g.GamePK,
+				HomeTeamID:   g.Teams.Home.Team.ID,
+				HomeTeamName: g.Teams.Home.Team.Name,
+				AwayTeamID:   g.Teams.Away.Team.ID,
+				AwayTeamName: g.Teams.Away.Team.Name,
+				Status:       g.Status.AbstractGameState,
 				GameTime:     gt,
 			})
 		}
@@ -459,18 +588,20 @@ func getLiveGames(ctx context.Context, baseURL string) (live []GameInfo, nextSta
 		}
 	}
 
-	// Find the soonest future non-terminal game start from today's schedule.
-	nextStart = firstFutureStart(games, now)
+	if len(live) == 0 {
+		// Find the soonest future non-terminal game start from today's schedule.
+		nextStart = firstFutureStart(games, now)
 
-	// If today has no future eligible games, check tomorrow.
-	// A failure here is non-fatal: live games already collected above still proceed normally.
-	if nextStart == nil {
-		tomorrow := nowET.Add(24 * time.Hour).Format("01/02/2006")
-		tmw, tmwErr := getSchedule(ctx, baseURL, tomorrow)
-		if tmwErr != nil {
-			log.Printf("getLiveGames: could not fetch tomorrow's schedule (non-fatal): %v", tmwErr)
-		} else {
-			nextStart = firstFutureStart(tmw, now)
+		// If today has no future eligible games, check tomorrow.
+		// A failure here is non-fatal: return nil nextStart and let the loop retry.
+		if nextStart == nil {
+			tomorrow := nowET.Add(24 * time.Hour).Format("01/02/2006")
+			tmw, tmwErr := getSchedule(ctx, baseURL, tomorrow)
+			if tmwErr != nil {
+				log.Printf("getLiveGames: could not fetch tomorrow's schedule (non-fatal): %v", tmwErr)
+			} else {
+				nextStart = firstFutureStart(tmw, now)
+			}
 		}
 	}
 
@@ -495,7 +626,7 @@ func firstFutureStart(games []GameInfo, now time.Time) *time.Time {
 	return soonest
 }
 
-func getLiveFeed(ctx context.Context, baseURL string, gamePK int) (map[string]any, error) {
+func getLiveFeed(ctx context.Context, baseURL string, gamePK int) (*liveFeedResponse, error) {
 	reqURL := fmt.Sprintf("%s/api/v1.1/game/%d/feed/live", baseURL, gamePK)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -505,23 +636,26 @@ func getLiveFeed(ctx context.Context, baseURL string, gamePK int) (map[string]an
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
+	if err := checkMLBStatus("live_feed", resp); err != nil {
+		return nil, err
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
-	var data map[string]any
+	var data liveFeedResponse
 	if err := json.Unmarshal(body, &data); err != nil {
 		return nil, err
 	}
-	return data, nil
+	return &data, nil
 }
 
 // getDiffPatch fetches the diffPatch endpoint and returns (liveData, newTimecode, error).
 // liveData is nil when the patch contains no offense changes (caller should skip process_game).
-// If the patch indicates offense changes, a full live feed is fetched automatically.
-// newTimecode equals startTimecode if a full fetch was triggered (timecode unchanged).
-func getDiffPatch(ctx context.Context, baseURL string, gamePK int, startTimecode string) (map[string]any, string, error) {
+// If the patch indicates offense changes, a full live feed is fetched automatically and
+// the full feed's timeStamp is returned (falling back to startTimecode only if empty).
+func getDiffPatch(ctx context.Context, baseURL string, gamePK int, startTimecode string) (*liveFeedResponse, string, error) {
 	reqURL := fmt.Sprintf("%s/api/v1.1/game/%d/feed/live/diffPatch", baseURL, gamePK)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
@@ -535,36 +669,85 @@ func getDiffPatch(ctx context.Context, baseURL string, gamePK int, startTimecode
 	if err != nil {
 		return nil, startTimecode, err
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
+	if err := checkMLBStatus("diff_patch", resp); err != nil {
+		return nil, startTimecode, err
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, startTimecode, err
 	}
 
-	var rawBody any
-	if err := json.Unmarshal(body, &rawBody); err != nil {
-		return nil, startTimecode, err
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, startTimecode, fmt.Errorf("empty diffPatch response")
 	}
 
-	fullResp, newTS, needsFull := parseDiffPatchBody(rawBody, startTimecode)
-	if needsFull {
-		full, err := getLiveFeed(ctx, baseURL, gamePK)
-		return full, startTimecode, err
+	switch trimmed[0] {
+	case '[':
+		var envelopes []diffEnvelope
+		if err := json.Unmarshal(trimmed, &envelopes); err != nil {
+			return nil, startTimecode, err
+		}
+		needsFull := false
+		newTS := startTimecode
+		for _, env := range envelopes {
+			for _, op := range env.Diff {
+				if strings.Contains(op.Path, "offense") {
+					needsFull = true
+					break
+				}
+				if op.Path == "/metaData/timeStamp" {
+					var ts string
+					if err := json.Unmarshal(op.Value, &ts); err == nil {
+						newTS = ts
+					}
+				}
+			}
+			if needsFull {
+				break
+			}
+		}
+		if needsFull {
+			full, err := getLiveFeed(ctx, baseURL, gamePK)
+			if err != nil {
+				return nil, startTimecode, err
+			}
+			ts := full.MetaData.TimeStamp
+			if ts == "" {
+				ts = startTimecode
+			}
+			return full, ts, nil
+		}
+		return nil, newTS, nil
+
+	case '{':
+		var full liveFeedResponse
+		if err := json.Unmarshal(trimmed, &full); err != nil {
+			return nil, startTimecode, err
+		}
+		ts := full.MetaData.TimeStamp
+		if ts == "" {
+			ts = startTimecode
+		}
+		return &full, ts, nil
+
+	default:
+		return nil, startTimecode, fmt.Errorf("unexpected diffPatch response starting with %q", trimmed[0])
 	}
-	return fullResp, newTS, nil
 }
 
 // ---------------------------------------------------------------------------
 // Diff engine
 // ---------------------------------------------------------------------------
 
-func processGame(ctx context.Context, rdb *goredis.Client, gamePK int, liveData map[string]any, game GameInfo) (int, error) {
+func processGame(ctx context.Context, rdb *goredis.Client, gamePK int, liveData *liveFeedResponse, game GameInfo) (int, error) {
 	if !isGameInProgress(liveData) {
 		return 0, nil
 	}
 
-	offense := extractOffenseState(liveData)
-	if len(offense) == 0 {
+	offense := liveData.LiveData.Linescore.Offense
+	if offense.Batter == nil && offense.OnDeck == nil {
 		return 0, nil
 	}
 
@@ -579,27 +762,23 @@ func processGame(ctx context.Context, rdb *goredis.Client, gamePK int, liveData 
 	type position struct {
 		posKey      string
 		streamState string
-		player      map[string]any
+		player      *liveFeedPlayer
 	}
 
 	positions := []position{
-		{"batter", "at_bat", mapOf(offense["batter"])},
-		{"onDeck", "on_deck", mapOf(offense["onDeck"])},
+		{"batter", "at_bat", offense.Batter},
+		{"onDeck", "on_deck", offense.OnDeck},
 	}
 
 	eventsEmitted := 0
 	newState := make(map[string]string)
 
 	for _, pos := range positions {
-		if pos.player == nil {
+		if pos.player == nil || pos.player.ID == 0 {
 			continue
 		}
-		playerIDf, _ := pos.player["id"].(float64)
-		playerID := strconv.Itoa(int(playerIDf))
-		playerName := str(pos.player["fullName"])
-		if playerID == "" || playerID == "0" {
-			continue
-		}
+		playerID := strconv.Itoa(pos.player.ID)
+		playerName := pos.player.FullName
 		newState[pos.posKey] = playerID
 
 		if playerID != prev[pos.posKey] {
@@ -621,6 +800,8 @@ func processGame(ctx context.Context, rdb *goredis.Client, gamePK int, liveData 
 			}
 			if err := rdb.XAdd(ctx, &goredis.XAddArgs{
 				Stream: transitionsStream,
+				MaxLen: transitionsMaxLen,
+				Approx: true,
 				Values: fields,
 			}).Err(); err != nil {
 				return eventsEmitted, fmt.Errorf("xadd transitions: %w", err)
@@ -645,47 +826,25 @@ func processGame(ctx context.Context, rdb *goredis.Client, gamePK int, liveData 
 	return eventsEmitted, nil
 }
 
-func isGameInProgress(liveData map[string]any) bool {
-	gameData, ok := liveData["gameData"].(map[string]any)
-	if !ok {
+func isGameInProgress(liveData *liveFeedResponse) bool {
+	if liveData == nil {
 		return false
 	}
-	status, ok := gameData["status"].(map[string]any)
-	if !ok {
+	detailed := liveData.GameData.Status.DetailedState
+	if detailed == "" {
 		return false
 	}
-	detailed, _ := status["detailedState"].(string)
 	return !nonLiveStates[detailed]
 }
 
-func extractOffenseState(liveData map[string]any) map[string]any {
-	ld, ok := liveData["liveData"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	ls, ok := ld["linescore"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	offense, _ := ls["offense"].(map[string]any)
-	return offense
-}
-
-func extractInningState(liveData map[string]any) (int, string, int) {
-	ld, ok := liveData["liveData"].(map[string]any)
-	if !ok {
+func extractInningState(liveData *liveFeedResponse) (int, string, int) {
+	if liveData == nil {
 		return 0, "", 0
 	}
-	ls, ok := ld["linescore"].(map[string]any)
-	if !ok {
-		return 0, "", 0
-	}
-
-	inningf, _ := ls["currentInning"].(float64)
-	inning := int(inningf)
-	isTop, _ := ls["isTopInning"].(bool)
-	outsf, _ := ls["outs"].(float64)
-	outs := int(outsf)
+	ls := liveData.LiveData.Linescore
+	inning := ls.CurrentInning
+	isTop := ls.IsTopInning
+	outs := ls.Outs
 
 	if outs == 3 {
 		if isTop {
@@ -751,25 +910,4 @@ func newUUID() string {
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
-func str(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return fmt.Sprint(v)
-}
-
-func sliceOf(v any) []any {
-	if s, ok := v.([]any); ok {
-		return s
-	}
-	return nil
-}
-
-func mapOf(v any) map[string]any {
-	if m, ok := v.(map[string]any); ok {
-		return m
-	}
-	return nil
 }

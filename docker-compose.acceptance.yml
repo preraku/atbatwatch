@@ -104,6 +104,7 @@ services:
       MLB_API_BASE_URL: http://mlb-stub:9001
       JWT_SECRET: acceptance-test-secret-do-not-use-in-prod
       CORS_ORIGIN: http://localhost:8001
+      WEBHOOK_ALLOWED_HOSTS: "webhook-capture,x.invalid"
     ports:
       - "127.0.0.1:8001:8000"
     depends_on:

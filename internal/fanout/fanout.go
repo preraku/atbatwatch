@@ -2,11 +2,14 @@ package fanout
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -18,10 +21,18 @@ import (
 )
 
 const (
-	transitionsStream = "events:transitions"
-	deliveriesStream  = "events:deliveries"
-	fanoutGroup       = "fanout-group"
-	fanoutConsumer    = "fanout-1"
+	transitionsStream          = "events:transitions"
+	transitionsDLQ             = "events:transitions:dlq"
+	deliveriesStream           = "events:deliveries"
+	fanoutGroup                = "fanout-group"
+	defaultFanoutConsumer      = "fanout-1"
+	defaultMinIdle             = 30 * time.Second
+	defaultReclaimInterval     = 30 * time.Second
+	defaultMaxDeliveryAttempts = 5
+	deliveriesMaxLen           = int64(100000)
+	dlqMaxLen                  = int64(1000)
+	xaddBatchSize              = 100
+	shutdownGrace              = 15 * time.Second
 )
 
 var (
@@ -100,24 +111,124 @@ func ensureGroup(ctx context.Context, rdb *goredis.Client) {
 	rdb.XGroupCreateMkStream(ctx, transitionsStream, fanoutGroup, "0")
 }
 
-// reclaimPEL reclaims messages idle for >30s from a previous crashed consumer.
-func reclaimPEL(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client) {
+func consumerName(fallback string) string {
+	if name := strings.TrimSpace(os.Getenv("CONSUMER_NAME")); name != "" {
+		return name
+	}
+	if host, err := os.Hostname(); err == nil && host != "" {
+		return host
+	}
+	return fallback
+}
+
+func envInt(key string, def int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return def
+	}
+	return v
+}
+
+func envDurationMs(key string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return def
+	}
+	return time.Duration(v) * time.Millisecond
+}
+
+func deadLetter(ctx context.Context, rdb *goredis.Client, msg goredis.XMessage, reason string) error {
+	values := make(map[string]interface{}, len(msg.Values)+2)
+	for k, v := range msg.Values {
+		values[k] = v
+	}
+	values["dlq_reason"] = reason
+	values["original_msg_id"] = msg.ID
+
+	if err := rdb.XAdd(ctx, &goredis.XAddArgs{
+		Stream: transitionsDLQ,
+		MaxLen: dlqMaxLen,
+		Approx: true,
+		Values: values,
+	}).Err(); err != nil {
+		return fmt.Errorf("xadd dlq: %w", err)
+	}
+	fanoutErrorsTotal.WithLabelValues("dead_letter").Inc()
+	if err := rdb.XAck(ctx, transitionsStream, fanoutGroup, msg.ID).Err(); err != nil {
+		return fmt.Errorf("xack after dlq: %w", err)
+	}
+	return nil
+}
+
+// reclaimPEL reclaims messages idle for >= minIdle from a crashed consumer and
+// dead-letters entries that have reached maxAttempts.
+func reclaimPEL(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, consumer string, minIdle time.Duration, maxAttempts int) {
 	cursor := "0-0"
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		msgs, next, err := rdb.XAutoClaim(ctx, &goredis.XAutoClaimArgs{
 			Stream:   transitionsStream,
 			Group:    fanoutGroup,
-			Consumer: fanoutConsumer,
-			MinIdle:  30 * time.Second,
+			Consumer: consumer,
+			MinIdle:  minIdle,
 			Start:    cursor,
 			Count:    100,
 		}).Result()
 		if err != nil {
-			log.Printf("fanout: xautoclaim: %v", err)
+			if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				log.Printf("fanout: xautoclaim: %v", err)
+			}
 			return
 		}
-		for _, msg := range msgs {
-			processOne(ctx, pool, rdb, msg.ID, msg.Values)
+		if len(msgs) > 0 {
+			pipe := rdb.Pipeline()
+			pendingCmds := make([]*goredis.XPendingExtCmd, len(msgs))
+			for i, msg := range msgs {
+				pendingCmds[i] = pipe.XPendingExt(ctx, &goredis.XPendingExtArgs{
+					Stream: transitionsStream,
+					Group:  fanoutGroup,
+					Start:  msg.ID,
+					End:    msg.ID,
+					Count:  1,
+				})
+			}
+			_, err := pipe.Exec(ctx)
+			if err != nil && !errors.Is(err, goredis.Nil) {
+				if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+					log.Printf("fanout: xpendingext: %v", err)
+				}
+			}
+
+			for i, msg := range msgs {
+				if ctx.Err() != nil {
+					return
+				}
+				if entries, pErr := pendingCmds[i].Result(); pErr == nil && len(entries) > 0 {
+					if entries[0].RetryCount >= int64(maxAttempts) {
+						log.Printf("fanout: dead-lettering msg %s after %d attempts (max %d)",
+							msg.ID, entries[0].RetryCount, maxAttempts)
+						dlCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+						if dlErr := deadLetter(dlCtx, rdb, msg, "max_attempts"); dlErr != nil {
+							log.Printf("fanout: dead-letter msg %s: %v", msg.ID, dlErr)
+						}
+						cancel()
+						continue
+					}
+				}
+				procCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+				processOne(procCtx, pool, rdb, msg.ID, msg.Values)
+				cancel()
+			}
 		}
 		if next == "0-0" || len(msgs) == 0 {
 			return
@@ -174,8 +285,11 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 	playerIDStr, _ := fields["player_id"].(string)
 	playerID, err := strconv.ParseInt(playerIDStr, 10, 64)
 	if err != nil {
-		log.Printf("fanout: invalid player_id %q: %v", playerIDStr, err)
+		log.Printf("fanout: invalid player_id %q in msg %s: %v", playerIDStr, msgID, err)
 		fanoutErrorsTotal.WithLabelValues("invalid_player_id").Inc()
+		if ackErr := rdb.XAck(ctx, transitionsStream, fanoutGroup, msgID).Err(); ackErr != nil {
+			log.Printf("fanout: xack malformed msg %s: %v", msgID, ackErr)
+		}
 		return
 	}
 
@@ -187,7 +301,7 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 		return
 	}
 
-	anyFailed := false
+	deliveries := make([]map[string]interface{}, 0, len(followers))
 	for _, f := range followers {
 		if f.webhookURL == "" && f.deviceToken == "" {
 			continue // no delivery channel
@@ -202,21 +316,45 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 		delivery["device_platform"] = f.devicePlatform
 		delivery["notify_at_bat"] = fmt.Sprintf("%t", f.notifyAtBat)
 		delivery["notify_on_deck"] = fmt.Sprintf("%t", f.notifyOnDeck)
+		deliveries = append(deliveries, delivery)
+	}
 
-		if err := rdb.XAdd(ctx, &goredis.XAddArgs{
-			Stream: deliveriesStream,
-			Values: delivery,
-		}).Err(); err != nil {
-			log.Printf("fanout: xadd delivery for user %d: %v", f.userID, err)
-			fanoutErrorsTotal.WithLabelValues("redis").Inc()
-			anyFailed = true
-			continue
+	anyFailed := false
+	for i := 0; i < len(deliveries); i += xaddBatchSize {
+		end := i + xaddBatchSize
+		if end > len(deliveries) {
+			end = len(deliveries)
 		}
-		fanoutJobsWrittenTotal.Inc()
+		chunk := deliveries[i:end]
+		pipe := rdb.Pipeline()
+		cmds := make([]*goredis.StringCmd, len(chunk))
+		for j, delivery := range chunk {
+			cmds[j] = pipe.XAdd(ctx, &goredis.XAddArgs{
+				Stream: deliveriesStream,
+				MaxLen: deliveriesMaxLen,
+				Approx: true,
+				Values: delivery,
+			})
+		}
+		if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, goredis.Nil) {
+			log.Printf("fanout: xadd pipeline chunk for msg %s: %v", msgID, err)
+			anyFailed = true
+		}
+		for j, cmd := range cmds {
+			if err := cmd.Err(); err != nil {
+				log.Printf("fanout: xadd delivery for user %s: %v", chunk[j]["user_id"], err)
+				fanoutErrorsTotal.WithLabelValues("redis").Inc()
+				anyFailed = true
+				continue
+			}
+			fanoutJobsWrittenTotal.Inc()
+		}
 	}
 
 	if !anyFailed {
-		rdb.XAck(ctx, transitionsStream, fanoutGroup, msgID)
+		if err := rdb.XAck(ctx, transitionsStream, fanoutGroup, msgID).Err(); err != nil {
+			log.Printf("fanout: xack msg %s: %v", msgID, err)
+		}
 		fanoutProcessingDuration.Observe(time.Since(start).Seconds())
 	}
 }
@@ -230,12 +368,16 @@ func fanoutOnce() error {
 	defer pool.Close()
 	defer rdb.Close()
 
+	consumer := consumerName(defaultFanoutConsumer)
+	minIdle := envDurationMs("PEL_MIN_IDLE_MS", defaultMinIdle)
+	maxAttempts := envInt("MAX_DELIVERY_ATTEMPTS", defaultMaxDeliveryAttempts)
+
 	ensureGroup(ctx, rdb)
-	reclaimPEL(ctx, pool, rdb)
+	reclaimPEL(ctx, pool, rdb, consumer, minIdle, maxAttempts)
 
 	results, err := rdb.XReadGroup(ctx, &goredis.XReadGroupArgs{
 		Group:    fanoutGroup,
-		Consumer: fanoutConsumer,
+		Consumer: consumer,
 		Streams:  []string{transitionsStream, ">"},
 		Count:    100,
 		Block:    -1, // -1 = no BLOCK arg = non-blocking
@@ -253,7 +395,9 @@ func fanoutOnce() error {
 }
 
 func runFanout() error {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	pool, rdb, err := connect(ctx)
 	if err != nil {
 		return err
@@ -261,26 +405,65 @@ func runFanout() error {
 	defer pool.Close()
 	defer rdb.Close()
 
+	consumer := consumerName(defaultFanoutConsumer)
+	minIdle := envDurationMs("PEL_MIN_IDLE_MS", defaultMinIdle)
+	reclaimInterval := envDurationMs("PEL_RECLAIM_INTERVAL_MS", defaultReclaimInterval)
+	maxAttempts := envInt("MAX_DELIVERY_ATTEMPTS", defaultMaxDeliveryAttempts)
+
 	ensureGroup(ctx, rdb)
-	reclaimPEL(ctx, pool, rdb)
-	log.Println("Fanout worker started.")
+	reclaimPEL(ctx, pool, rdb, consumer, minIdle, maxAttempts)
+
+	ticker := time.NewTicker(reclaimInterval)
+	defer ticker.Stop()
+
+	log.Printf("Fanout worker started (consumer=%s).", consumer)
 
 	for {
+		if ctx.Err() != nil {
+			log.Println("Fanout worker shutting down.")
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			log.Println("Fanout worker shutting down.")
+			return nil
+		case <-ticker.C:
+			reclaimPEL(ctx, pool, rdb, consumer, minIdle, maxAttempts)
+		default:
+		}
+
 		results, err := rdb.XReadGroup(ctx, &goredis.XReadGroupArgs{
 			Group:    fanoutGroup,
-			Consumer: fanoutConsumer,
+			Consumer: consumer,
 			Streams:  []string{transitionsStream, ">"},
 			Count:    10,
 			Block:    5 * time.Second,
 		}).Result()
-		if err != nil && err != goredis.Nil {
-			log.Printf("Fanout worker error: %v", err)
-			time.Sleep(time.Second)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				log.Println("Fanout worker shutting down.")
+				return nil
+			}
+			if err != goredis.Nil {
+				log.Printf("Fanout worker error: %v", err)
+				select {
+				case <-ctx.Done():
+					log.Println("Fanout worker shutting down.")
+					return nil
+				case <-time.After(time.Second):
+				}
+			}
 			continue
 		}
 		for _, stream := range results {
 			for _, msg := range stream.Messages {
-				processOne(ctx, pool, rdb, msg.ID, msg.Values)
+				procCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+				processOne(procCtx, pool, rdb, msg.ID, msg.Values)
+				cancel()
+				if ctx.Err() != nil {
+					log.Println("Fanout worker shutting down.")
+					return nil
+				}
 			}
 		}
 	}

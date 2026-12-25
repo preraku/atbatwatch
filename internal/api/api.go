@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	jwtlib "github.com/golang-jwt/jwt/v5"
@@ -37,10 +42,25 @@ const (
 )
 
 var (
-	jwtSecret   []byte
-	dbPool      *pgxpool.Pool
-	mlbBase     string
-	corsOrigins []string
+	jwtSecret           []byte
+	dbPool              *pgxpool.Pool
+	mlbBase             string
+	corsOrigins         []string
+	webhookAllowedHosts []string
+	dummyPasswordHash   string
+
+	argon2Sem = make(chan struct{}, 4)
+
+	mlbSearchClient = &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			MaxIdleConns:        50,
+			MaxIdleConnsPerHost: 20,
+			IdleConnTimeout:     90 * time.Second,
+		},
+	}
+
+	searchCache = newPlayerSearchCache(5*time.Minute, 500)
 )
 
 var (
@@ -121,10 +141,16 @@ func instrument(route string, h http.HandlerFunc) http.HandlerFunc {
 func startBusinessGaugeTicker(ctx context.Context) {
 	updateGauges := func() {
 		var n int64
-		if err := dbPool.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&n); err == nil {
+		uCtx, uCancel := context.WithTimeout(ctx, 5*time.Second)
+		err := dbPool.QueryRow(uCtx, "SELECT COUNT(*) FROM users").Scan(&n)
+		uCancel()
+		if err == nil {
 			usersTotal.Set(float64(n))
 		}
-		if err := dbPool.QueryRow(ctx, "SELECT COUNT(*) FROM follows").Scan(&n); err == nil {
+		fCtx, fCancel := context.WithTimeout(ctx, 5*time.Second)
+		err = dbPool.QueryRow(fCtx, "SELECT COUNT(*) FROM follows").Scan(&n)
+		fCancel()
+		if err == nil {
 			followsTotal.Set(float64(n))
 		}
 	}
@@ -149,6 +175,7 @@ func runAPI() error {
 	if mlbBase == "" {
 		mlbBase = "https://ws.statsapi.mlb.com"
 	}
+	corsOrigins = nil
 	if raw := os.Getenv("CORS_ORIGIN"); raw != "" {
 		for _, o := range strings.Split(raw, ",") {
 			if o = strings.TrimSpace(o); o != "" {
@@ -156,9 +183,24 @@ func runAPI() error {
 			}
 		}
 	}
+	webhookAllowedHosts = nil
+	if raw := os.Getenv("WEBHOOK_ALLOWED_HOSTS"); raw != "" {
+		for _, h := range strings.Split(raw, ",") {
+			if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+				webhookAllowedHosts = append(webhookAllowedHosts, h)
+			}
+		}
+	}
 
-	ctx := context.Background()
 	var err error
+	dummyPasswordHash, err = hashPassword("atbatwatch-dummy-password")
+	if err != nil {
+		return fmt.Errorf("dummy password hash: %w", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	dbPool, err = pgxpool.New(ctx, pgxDSN(mustEnv("DATABASE_URL")))
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
@@ -205,7 +247,27 @@ func runAPI() error {
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
-	return srv.ListenAndServe()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		log.Printf("shutting down API server")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("shutdown: %w", err)
+		}
+		return <-errCh
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +280,7 @@ func corsMiddleware(next http.Handler) http.Handler {
 		for _, allowed := range corsOrigins {
 			if origin == allowed {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, PATCH, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
@@ -230,6 +293,48 @@ func corsMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func validateWebhookURL(raw string, allowedHosts []string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return errors.New("empty host")
+	}
+	for _, allowed := range allowedHosts {
+		if host == allowed && (u.Scheme == "http" || u.Scheme == "https") {
+			return nil
+		}
+	}
+	if u.Scheme != "https" {
+		return errors.New("webhook scheme must be https")
+	}
+	switch host {
+	case "discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com":
+	default:
+		return errors.New("webhook host is not allowed")
+	}
+	if !strings.HasPrefix(u.Path, "/api/webhooks/") {
+		return errors.New("webhook path must start with /api/webhooks/")
+	}
+	return nil
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "Request body too large")
+			return false
+		}
+		writeError(w, http.StatusUnprocessableEntity, "Invalid JSON")
+		return false
+	}
+	return true
 }
 
 func mustEnv(key string) string {
@@ -263,6 +368,8 @@ func hashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
+	argon2Sem <- struct{}{}
+	defer func() { <-argon2Sem }()
 	hash := argon2.IDKey([]byte(password), salt, argon2Iters, argon2Memory, argon2Threads, argon2KeyLen)
 	enc := base64.RawStdEncoding
 	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
@@ -280,7 +387,7 @@ func verifyPassword(password, encoded string) bool {
 	}
 	var m, t, p uint32
 	_, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &m, &t, &p)
-	if err != nil || p > 255 {
+	if err != nil || m == 0 || m > 256*1024 || t == 0 || t > 10 || p == 0 || p > 255 {
 		return false
 	}
 	enc := base64.RawStdEncoding
@@ -289,20 +396,14 @@ func verifyPassword(password, encoded string) bool {
 		return false
 	}
 	expectedHash, err := enc.DecodeString(parts[5])
-	if err != nil {
+	if err != nil || len(expectedHash) == 0 {
 		return false
 	}
 	keyLen := uint32(len(expectedHash))
+	argon2Sem <- struct{}{}
+	defer func() { <-argon2Sem }()
 	hash := argon2.IDKey([]byte(password), salt, t, m, uint8(p), keyLen)
-	if len(hash) != len(expectedHash) {
-		return false
-	}
-	// constant-time comparison
-	var diff byte
-	for i := range hash {
-		diff |= hash[i] ^ expectedHash[i]
-	}
-	return diff == 0
+	return subtle.ConstantTimeCompare(hash, expectedHash) == 1
 }
 
 // ---------------------------------------------------------------------------
@@ -380,13 +481,25 @@ type signupRequest struct {
 
 func handleSignup(w http.ResponseWriter, r *http.Request) {
 	var req signupRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "Invalid JSON")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 	if req.Email == "" || req.Password == "" {
 		writeError(w, http.StatusUnprocessableEntity, "email and password are required")
 		return
+	}
+	if req.DiscordWebhook != nil {
+		trimmed := strings.TrimSpace(*req.DiscordWebhook)
+		if trimmed == "" {
+			req.DiscordWebhook = nil
+		} else {
+			if err := validateWebhookURL(trimmed, webhookAllowedHosts); err != nil {
+				writeError(w, http.StatusUnprocessableEntity, "Invalid discord_webhook URL")
+				return
+			}
+			req.DiscordWebhook = &trimmed
+		}
 	}
 
 	ctx := r.Context()
@@ -437,10 +550,10 @@ type loginRequest struct {
 
 func handleLogin(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "Invalid JSON")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
+	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
 
 	ctx := r.Context()
 
@@ -449,13 +562,20 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	err := dbPool.QueryRow(ctx,
 		"SELECT user_id, password_hash FROM users WHERE email=$1", req.Email,
 	).Scan(&userID, &hash)
-	if err == pgx.ErrNoRows || (err == nil && !verifyPassword(req.Password, hash)) {
+	if err == pgx.ErrNoRows {
+		if dummyPasswordHash != "" {
+			verifyPassword(req.Password, dummyPasswordHash)
+		}
 		writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 	if err != nil {
 		log.Printf("login query: %v", err)
 		writeError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	if !verifyPassword(req.Password, hash) {
+		writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
 
@@ -530,12 +650,12 @@ type followRequest struct {
 
 func handleAddFollow(w http.ResponseWriter, r *http.Request) {
 	var req followRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "Invalid JSON")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.PlayerID == 0 || req.FullName == "" {
-		writeError(w, http.StatusUnprocessableEntity, "player_id and full_name are required")
+	req.FullName = strings.TrimSpace(req.FullName)
+	if req.PlayerID <= 0 || req.FullName == "" || len(req.FullName) > 255 {
+		writeError(w, http.StatusUnprocessableEntity, "valid player_id and full_name (1-255 chars) are required")
 		return
 	}
 
@@ -547,9 +667,8 @@ func handleAddFollow(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO players (player_id, full_name, team, position)
 		 VALUES ($1, $2, $3, $4)
 		 ON CONFLICT (player_id) DO UPDATE
-		   SET full_name = EXCLUDED.full_name,
-		       team = COALESCE(EXCLUDED.team, players.team),
-		       position = COALESCE(EXCLUDED.position, players.position)`,
+		   SET team = COALESCE(players.team, EXCLUDED.team),
+		       position = COALESCE(players.position, EXCLUDED.position)`,
 		req.PlayerID, req.FullName, req.Team, req.Position,
 	)
 	if err != nil {
@@ -605,8 +724,8 @@ func handleDeleteFollow(w http.ResponseWriter, r *http.Request) {
 }
 
 type updatePrefsRequest struct {
-	NotifyAtBat  bool `json:"notify_at_bat"`
-	NotifyOnDeck bool `json:"notify_on_deck"`
+	NotifyAtBat  *bool `json:"notify_at_bat"`
+	NotifyOnDeck *bool `json:"notify_on_deck"`
 }
 
 func handleUpdateFollowPrefs(w http.ResponseWriter, r *http.Request) {
@@ -618,8 +737,11 @@ func handleUpdateFollowPrefs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req updatePrefsRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "Invalid JSON")
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.NotifyAtBat == nil && req.NotifyOnDeck == nil {
+		writeError(w, http.StatusUnprocessableEntity, "at least one preference field is required")
 		return
 	}
 
@@ -627,7 +749,10 @@ func handleUpdateFollowPrefs(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	result, err := dbPool.Exec(ctx,
-		`UPDATE follows SET notify_at_bat=$3, notify_on_deck=$4 WHERE user_id=$1 AND player_id=$2`,
+		`UPDATE follows
+		 SET notify_at_bat = COALESCE($3, notify_at_bat),
+		     notify_on_deck = COALESCE($4, notify_on_deck)
+		 WHERE user_id=$1 AND player_id=$2`,
 		userID, playerID, req.NotifyAtBat, req.NotifyOnDeck,
 	)
 	if err != nil {
@@ -653,8 +778,7 @@ type deviceTokenRequest struct {
 
 func handleUpdateDeviceToken(w http.ResponseWriter, r *http.Request) {
 	var req deviceTokenRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "Invalid JSON")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	if len(req.DeviceToken) > 512 {
@@ -694,132 +818,268 @@ func handleUpdateDeviceToken(w http.ResponseWriter, r *http.Request) {
 // Player search handler
 // ---------------------------------------------------------------------------
 
+type searchPlayerResult struct {
+	PlayerID int64   `json:"player_id"`
+	FullName string  `json:"full_name"`
+	Team     *string `json:"team"`
+	Position *string `json:"position"`
+}
+
+type peopleSearchResponse struct {
+	People []struct {
+		ID       int64  `json:"id"`
+		FullName string `json:"fullName"`
+		Active   *bool  `json:"active"`
+	} `json:"people"`
+}
+
+type peopleBatchResponse struct {
+	People []struct {
+		ID          int64  `json:"id"`
+		FullName    string `json:"fullName"`
+		CurrentTeam *struct {
+			Name        string `json:"name"`
+			ParentOrgID *int64 `json:"parentOrgId"`
+		} `json:"currentTeam"`
+		PrimaryPosition *struct {
+			Abbreviation string `json:"abbreviation"`
+		} `json:"primaryPosition"`
+	} `json:"people"`
+}
+
+type searchCacheEntry struct {
+	players   []searchPlayerResult
+	expiresAt time.Time
+}
+
+type playerSearchCache struct {
+	mu         sync.RWMutex
+	entries    map[string]searchCacheEntry
+	ttl        time.Duration
+	maxEntries int
+}
+
+func newPlayerSearchCache(ttl time.Duration, maxEntries int) *playerSearchCache {
+	return &playerSearchCache{
+		entries:    make(map[string]searchCacheEntry),
+		ttl:        ttl,
+		maxEntries: maxEntries,
+	}
+}
+
+func (c *playerSearchCache) get(key string) ([]searchPlayerResult, bool) {
+	c.mu.RLock()
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	if time.Now().After(entry.expiresAt) {
+		c.mu.Lock()
+		if cur, exists := c.entries[key]; exists && time.Now().After(cur.expiresAt) {
+			delete(c.entries, key)
+		}
+		c.mu.Unlock()
+		return nil, false
+	}
+	out := make([]searchPlayerResult, len(entry.players))
+	copy(out, entry.players)
+	return out, true
+}
+
+func (c *playerSearchCache) set(key string, players []searchPlayerResult) {
+	now := time.Now()
+	stored := make([]searchPlayerResult, len(players))
+	copy(stored, players)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if len(c.entries) >= c.maxEntries {
+		for k, v := range c.entries {
+			if now.After(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= c.maxEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range c.entries {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
+
+	c.entries[key] = searchCacheEntry{
+		players:   stored,
+		expiresAt: now.Add(c.ttl),
+	}
+}
+
+func (c *playerSearchCache) reset() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
 func handlePlayerSearch(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query().Get("q")
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if len(q) < 2 {
-		writeJSON(w, http.StatusOK, map[string]any{"players": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"players": []searchPlayerResult{}})
 		return
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	cacheKey := strings.ToLower(q)
+	if cached, ok := searchCache.get(cacheKey); ok {
+		writeJSON(w, http.StatusOK, map[string]any{"players": cached})
+		return
+	}
 
 	// Search
 	searchURL := mlbBase + "/api/v1/people/search"
-	searchReq, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, searchURL, nil)
+	searchReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, searchURL, nil)
+	if err != nil {
+		log.Printf("player search request: %v", err)
+		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+		return
+	}
 	qp := searchReq.URL.Query()
 	qp.Set("names", q)
 	searchReq.URL.RawQuery = qp.Encode()
 
-	searchResp, err := client.Do(searchReq)
+	searchResp, err := mlbSearchClient.Do(searchReq)
 	if err != nil {
 		log.Printf("player search: %v", err)
-		writeJSON(w, http.StatusOK, map[string]any{"players": []any{}})
+		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
 		return
 	}
 	defer searchResp.Body.Close()
 
-	body, _ := io.ReadAll(searchResp.Body)
-	var searchData map[string]any
-	if err := json.Unmarshal(body, &searchData); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"players": []any{}})
+	if searchResp.StatusCode < 200 || searchResp.StatusCode >= 300 {
+		io.Copy(io.Discard, io.LimitReader(searchResp.Body, 4096))
+		log.Printf("player search upstream status: %d", searchResp.StatusCode)
+		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
 		return
 	}
 
-	rawPeople, _ := searchData["people"].([]any)
-	var active []map[string]any
-	for _, p := range rawPeople {
-		person, ok := p.(map[string]any)
-		if !ok {
+	var searchData peopleSearchResponse
+	if err := json.NewDecoder(searchResp.Body).Decode(&searchData); err != nil {
+		log.Printf("player search decode: %v", err)
+		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+		return
+	}
+
+	type activePlayer struct {
+		id       int64
+		fullName string
+	}
+	seen := make(map[int64]struct{})
+	var active []activePlayer
+	var idStrings []string
+	for _, p := range searchData.People {
+		if p.Active != nil && !*p.Active {
 			continue
 		}
-		if act, ok := person["active"].(bool); ok && !act {
+		if p.ID <= 0 {
 			continue
 		}
-		active = append(active, person)
+		if _, dup := seen[p.ID]; dup {
+			continue
+		}
+		seen[p.ID] = struct{}{}
+		active = append(active, activePlayer{id: p.ID, fullName: p.FullName})
+		idStrings = append(idStrings, strconv.FormatInt(p.ID, 10))
+		if len(active) == 50 {
+			break
+		}
 	}
 
 	if len(active) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"players": []any{}})
+		empty := []searchPlayerResult{}
+		searchCache.set(cacheKey, empty)
+		writeJSON(w, http.StatusOK, map[string]any{"players": empty})
 		return
 	}
 
-	type personDetail struct {
-		idx    int
-		detail map[string]any
-		err    error
+	// Fetch details in a single batch request
+	batchURL := mlbBase + "/api/v1/people"
+	batchReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, batchURL, nil)
+	if err != nil {
+		log.Printf("player batch request: %v", err)
+		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+		return
+	}
+	bp := batchReq.URL.Query()
+	bp.Set("personIds", strings.Join(idStrings, ","))
+	bp.Set("hydrate", "currentTeam")
+	batchReq.URL.RawQuery = bp.Encode()
+
+	batchResp, err := mlbSearchClient.Do(batchReq)
+	if err != nil {
+		log.Printf("player batch fetch: %v", err)
+		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+		return
+	}
+	defer batchResp.Body.Close()
+
+	if batchResp.StatusCode < 200 || batchResp.StatusCode >= 300 {
+		io.Copy(io.Discard, io.LimitReader(batchResp.Body, 4096))
+		log.Printf("player batch upstream status: %d", batchResp.StatusCode)
+		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+		return
 	}
 
-	results := make([]map[string]any, len(active))
-	detailCh := make(chan personDetail, len(active))
-
-	for i, p := range active {
-		go func(idx int, pid any) {
-			idStr := fmt.Sprintf("%v", pid)
-			url := fmt.Sprintf("%s/api/v1/people/%s?hydrate=currentTeam", mlbBase, idStr)
-			req2, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, url, nil)
-			resp2, err := client.Do(req2)
-			if err != nil {
-				detailCh <- personDetail{idx: idx, err: err}
-				return
-			}
-			defer resp2.Body.Close()
-			b2, _ := io.ReadAll(resp2.Body)
-			var d2 map[string]any
-			json.Unmarshal(b2, &d2)
-			people2, _ := d2["people"].([]any)
-			if len(people2) == 0 {
-				detailCh <- personDetail{idx: idx, err: fmt.Errorf("not found")}
-				return
-			}
-			detail, _ := people2[0].(map[string]any)
-			detailCh <- personDetail{idx: idx, detail: detail}
-		}(i, p["id"])
+	var batchData peopleBatchResponse
+	if err := json.NewDecoder(batchResp.Body).Decode(&batchData); err != nil {
+		log.Printf("player batch decode: %v", err)
+		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+		return
 	}
 
-	for range active {
-		pd := <-detailCh
-		if pd.err != nil || pd.detail == nil {
-			continue
-		}
-		results[pd.idx] = pd.detail
+	type personInfo struct {
+		minorLeague bool
+		team        *string
+		position    *string
 	}
-
-	var players []map[string]any
-	for i, p := range active {
-		detail := results[i]
-		if detail == nil {
-			continue
-		}
-		team, _ := detail["currentTeam"].(map[string]any)
-		if _, hasParent := team["parentOrgId"]; hasParent {
-			continue
-		}
-		var teamName *string
-		if name, ok := team["name"].(string); ok {
-			teamName = &name
-		}
-		var position *string
-		if pos, ok := detail["primaryPosition"].(map[string]any); ok {
-			if abbr, ok := pos["abbreviation"].(string); ok {
-				position = &abbr
+	detailByID := make(map[int64]personInfo, len(batchData.People))
+	for _, d := range batchData.People {
+		info := personInfo{}
+		if d.CurrentTeam != nil {
+			if d.CurrentTeam.ParentOrgID != nil {
+				info.minorLeague = true
+			}
+			if d.CurrentTeam.Name != "" {
+				name := d.CurrentTeam.Name
+				info.team = &name
 			}
 		}
-		playerID := int64(0)
-		switch v := p["id"].(type) {
-		case float64:
-			playerID = int64(v)
-		case int64:
-			playerID = v
+		if d.PrimaryPosition != nil && d.PrimaryPosition.Abbreviation != "" {
+			abbr := d.PrimaryPosition.Abbreviation
+			info.position = &abbr
 		}
-		players = append(players, map[string]any{
-			"player_id": playerID,
-			"full_name": p["fullName"],
-			"team":      teamName,
-			"position":  position,
+		detailByID[d.ID] = info
+	}
+
+	players := make([]searchPlayerResult, 0, len(active))
+	for _, p := range active {
+		info, ok := detailByID[p.id]
+		if !ok || info.minorLeague {
+			continue
+		}
+		players = append(players, searchPlayerResult{
+			PlayerID: p.id,
+			FullName: p.fullName,
+			Team:     info.team,
+			Position: info.position,
 		})
 	}
-	if players == nil {
-		players = []map[string]any{}
-	}
+
+	searchCache.set(cacheKey, players)
 	writeJSON(w, http.StatusOK, map[string]any{"players": players})
 }

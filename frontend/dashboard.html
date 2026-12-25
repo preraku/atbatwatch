@@ -102,29 +102,62 @@
       try {
         const data = await request("GET", "/me/follows");
         if (data.follows.length === 0) {
-          list.innerHTML = '<li class="empty">No players followed yet.</li>';
+          const emptyLi = document.createElement("li");
+          emptyLi.className = "empty";
+          emptyLi.textContent = "No players followed yet.";
+          list.replaceChildren(emptyLi);
           return;
         }
-        list.innerHTML = data.follows.map(p => {
+        const frag = document.createDocumentFragment();
+        for (const p of data.follows) {
+          const li = document.createElement("li");
+
+          const info = document.createElement("div");
+          info.className = "player-info";
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "player-name";
+          nameSpan.textContent = p.full_name;
+          info.appendChild(nameSpan);
           const meta = playerMeta(p.team, p.position);
-          return `<li>
-            <div class="player-info">
-              <span class="player-name">${p.full_name}</span>
-              ${meta ? `<span class="player-meta">${meta}</span>` : ""}
-            </div>
-            <input type="checkbox" class="pref-cb" data-id="${p.player_id}" data-pref="at_bat" ${p.notify_at_bat ? "checked" : ""}>
-            <input type="checkbox" class="pref-cb" data-id="${p.player_id}" data-pref="on_deck" ${p.notify_on_deck ? "checked" : ""}>
-            <button data-id="${p.player_id}" data-name="${p.full_name}" class="unfollow-btn">Unfollow</button>
-          </li>`;
-        }).join("");
-        list.querySelectorAll(".unfollow-btn").forEach(btn => {
+          if (meta) {
+            const metaSpan = document.createElement("span");
+            metaSpan.className = "player-meta";
+            metaSpan.textContent = meta;
+            info.appendChild(metaSpan);
+          }
+
+          const atBatCb = document.createElement("input");
+          atBatCb.type = "checkbox";
+          atBatCb.className = "pref-cb";
+          atBatCb.dataset.id = String(p.player_id);
+          atBatCb.dataset.pref = "at_bat";
+          atBatCb.checked = Boolean(p.notify_at_bat);
+          atBatCb.addEventListener("change", () => updatePref(atBatCb));
+
+          const onDeckCb = document.createElement("input");
+          onDeckCb.type = "checkbox";
+          onDeckCb.className = "pref-cb";
+          onDeckCb.dataset.id = String(p.player_id);
+          onDeckCb.dataset.pref = "on_deck";
+          onDeckCb.checked = Boolean(p.notify_on_deck);
+          onDeckCb.addEventListener("change", () => updatePref(onDeckCb));
+
+          const btn = document.createElement("button");
+          btn.className = "unfollow-btn";
+          btn.dataset.id = String(p.player_id);
+          btn.dataset.name = p.full_name;
+          btn.textContent = "Unfollow";
           btn.addEventListener("click", () => unfollow(+btn.dataset.id, btn.dataset.name));
-        });
-        list.querySelectorAll(".pref-cb").forEach(cb => {
-          cb.addEventListener("change", () => updatePref(cb));
-        });
+
+          li.append(info, atBatCb, onDeckCb, btn);
+          frag.appendChild(li);
+        }
+        list.replaceChildren(frag);
       } catch (err) {
-        list.innerHTML = `<li class="err">${err.message}</li>`;
+        const errLi = document.createElement("li");
+        errLi.className = "err";
+        errLi.textContent = err.message;
+        list.replaceChildren(errLi);
       }
     }
 
@@ -171,35 +204,52 @@
       const q = searchInput.value.trim();
       if (!q) return;
       searchErr.hidden = true;
-      resultsEl.innerHTML = "Searching…";
+      resultsEl.textContent = "Searching…";
       try {
         const data = await request("GET", `/players/search?q=${encodeURIComponent(q)}`);
         if (data.players.length === 0) {
-          resultsEl.innerHTML = '<div class="empty">No active MLB players found.</div>';
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.textContent = "No active MLB players found.";
+          resultsEl.replaceChildren(empty);
           return;
         }
-        resultsEl.innerHTML = data.players.map(p => {
+        const frag = document.createDocumentFragment();
+        for (const p of data.players) {
+          const item = document.createElement("div");
+          item.className = "result-item";
+
+          const info = document.createElement("div");
+          info.className = "player-info";
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "player-name";
+          nameSpan.textContent = p.full_name;
+          info.appendChild(nameSpan);
           const meta = playerMeta(p.team, p.position);
-          return `<div class="result-item">
-            <div class="player-info">
-              <span class="player-name">${p.full_name}</span>
-              ${meta ? `<span class="player-meta">${meta}</span>` : ""}
-            </div>
-            <button
-              data-id="${p.player_id}"
-              data-name="${p.full_name}"
-              data-team="${p.team ?? ""}"
-              data-position="${p.position ?? ""}"
-              class="follow-btn">Follow</button>
-          </div>`;
-        }).join("");
-        resultsEl.querySelectorAll(".follow-btn").forEach(btn => {
+          if (meta) {
+            const metaSpan = document.createElement("span");
+            metaSpan.className = "player-meta";
+            metaSpan.textContent = meta;
+            info.appendChild(metaSpan);
+          }
+
+          const btn = document.createElement("button");
+          btn.className = "follow-btn";
+          btn.dataset.id = String(p.player_id);
+          btn.dataset.name = p.full_name;
+          btn.dataset.team = p.team ?? "";
+          btn.dataset.position = p.position ?? "";
+          btn.textContent = "Follow";
           btn.addEventListener("click", () =>
             follow(+btn.dataset.id, btn.dataset.name, btn.dataset.team || null, btn.dataset.position || null, btn)
           );
-        });
+
+          item.append(info, btn);
+          frag.appendChild(item);
+        }
+        resultsEl.replaceChildren(frag);
       } catch (err) {
-        resultsEl.innerHTML = "";
+        resultsEl.replaceChildren();
         searchErr.textContent = err.message;
         searchErr.hidden = false;
       }

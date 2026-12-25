@@ -22,10 +22,14 @@ STORAGE_BOX_USER="${STORAGE_BOX_USER:-}"
 
 mkdir -p "$BACKUP_DIR"
 
+TMP_FILE="$BACKUP_DIR/.${FILENAME}.tmp"
+trap 'rm -f "$TMP_FILE"' EXIT
+
 echo "[backup] dumping $POSTGRES_DB at $DATE"
 docker compose -f "$APP_DIR/docker-compose.prod.yml" exec -T postgres \
     pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB" \
-    | gzip > "$BACKUP_DIR/$FILENAME"
+    | gzip > "$TMP_FILE"
+mv "$TMP_FILE" "$BACKUP_DIR/$FILENAME"
 
 echo "[backup] wrote $BACKUP_DIR/$FILENAME ($(du -sh "$BACKUP_DIR/$FILENAME" | cut -f1))"
 

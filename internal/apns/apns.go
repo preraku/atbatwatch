@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sync"
 	"time"
@@ -131,6 +132,17 @@ func (c *Client) bearer() (string, error) {
 	return signed, nil
 }
 
+// invalidateBearer clears the cached token only if it still matches tok so a
+// concurrently minted token is not clobbered.
+func (c *Client) invalidateBearer(tok string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.bearerTok == tok {
+		c.bearerTok = ""
+		c.issuedAt = time.Time{}
+	}
+}
+
 type alert struct {
 	Body string `json:"body"`
 }
@@ -152,7 +164,7 @@ type apnsError struct {
 // Send delivers an alert push to one device token. Returns ErrUnregistered
 // (wrapped) when APNs reports the token is gone; other non-2xx responses are
 // returned as generic errors.
-func (c *Client) Send(ctx context.Context, deviceToken, text, url string) error {
+func (c *Client) Send(ctx context.Context, deviceToken, text, deepLinkURL string) error {
 	bearerTok, err := c.bearer()
 	if err != nil {
 		return err
@@ -160,10 +172,10 @@ func (c *Client) Send(ctx context.Context, deviceToken, text, url string) error 
 
 	body, _ := json.Marshal(pushPayload{
 		Aps: aps{Alert: alert{Body: text}, Sound: "default"},
-		URL: url,
+		URL: deepLinkURL,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.baseURL+"/3/device/"+deviceToken, bytes.NewReader(body))
+		c.baseURL+"/3/device/"+url.PathEscape(deviceToken), bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -180,6 +192,7 @@ func (c *Client) Send(ctx context.Context, deviceToken, text, url string) error 
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil
 	}
 
@@ -187,6 +200,9 @@ func (c *Client) Send(ctx context.Context, deviceToken, text, url string) error 
 	var apnsErr apnsError
 	_ = json.Unmarshal(respBody, &apnsErr)
 
+	if resp.StatusCode == http.StatusForbidden && apnsErr.Reason == "ExpiredProviderToken" {
+		c.invalidateBearer(bearerTok)
+	}
 	if resp.StatusCode == http.StatusGone || apnsErr.Reason == "BadDeviceToken" || apnsErr.Reason == "Unregistered" {
 		return fmt.Errorf("apns %d (%s): %w", resp.StatusCode, apnsErr.Reason, ErrUnregistered)
 	}

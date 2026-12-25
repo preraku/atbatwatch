@@ -4,6 +4,7 @@ Records inbound Discord webhook POSTs and APNs push POSTs in memory so tests
 can assert on them.
 """
 
+import asyncio
 import time
 from typing import Optional
 
@@ -12,6 +13,7 @@ from fastapi import FastAPI, Request, Response
 app = FastAPI()
 
 _captured: list[dict] = []
+_attempts: dict[str, int] = {}
 
 
 @app.get("/health")
@@ -25,14 +27,32 @@ async def capture(webhook_id: str, request: Request):
         body = await request.json()
     except Exception:
         body = (await request.body()).decode("utf-8", errors="replace")
+    attempt = _attempts.get(webhook_id, 0) + 1
+    _attempts[webhook_id] = attempt
+    if webhook_id.startswith("flaky-"):
+        status = 500 if attempt == 1 else 200
+    elif webhook_id.startswith("dead-"):
+        status = 404
+    elif webhook_id.startswith("slow-"):
+        await asyncio.sleep(1.5)
+        status = 200
+    else:
+        status = 200
     _captured.append(
         {
             "webhook_id": webhook_id,
             "body": body,
             "headers": dict(request.headers),
+            "status": status,
             "timestamp": time.time(),
         }
     )
+    if status != 200:
+        return Response(
+            status_code=status,
+            content=f'{{"error":"stub status {status}"}}',
+            media_type="application/json",
+        )
     return {"status": "ok"}
 
 
@@ -75,4 +95,5 @@ def get_captured(webhook_id: Optional[str] = None, device_token: Optional[str] =
 @app.delete("/captured")
 def delete_captured():
     _captured.clear()
+    _attempts.clear()
     return {"status": "ok"}

@@ -126,6 +126,11 @@ class MlbStubClient:
         diff_patch_path: Optional[str] = None,
         schedule_path: Optional[str] = None,
         schedule_json: Optional[str] = None,
+        schedule_fail_count: Optional[int] = None,
+        live_feed_json_sequence: Optional[list[str]] = None,
+        diff_patch_json_sequence: Optional[list[str]] = None,
+        people_search_json: Optional[str] = None,
+        people_batch_json: Optional[str] = None,
     ) -> None:
         payload: dict = {}
         if game_pk is not None:
@@ -138,6 +143,16 @@ class MlbStubClient:
             payload["schedule_path"] = schedule_path
         if schedule_json is not None:
             payload["schedule_json"] = schedule_json
+        if schedule_fail_count is not None:
+            payload["schedule_fail_count"] = schedule_fail_count
+        if live_feed_json_sequence is not None:
+            payload["live_feed_json_sequence"] = live_feed_json_sequence
+        if diff_patch_json_sequence is not None:
+            payload["diff_patch_json_sequence"] = diff_patch_json_sequence
+        if people_search_json is not None:
+            payload["people_search_json"] = people_search_json
+        if people_batch_json is not None:
+            payload["people_batch_json"] = people_batch_json
         httpx.post(
             f"{self._base}/admin/configure", json=payload, timeout=5
         ).raise_for_status()
