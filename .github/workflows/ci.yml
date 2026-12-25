@@ -16,42 +16,50 @@ permissions:
   contents: read
 
 jobs:
+  lint-acceptance:
+    name: Lint acceptance
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: astral-sh/setup-uv@v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Lint & format check acceptance tests
+        run: |
+          uv sync --group dev --no-install-project
+          uv run --no-project ruff check acceptance/
+          uv run --no-project ruff format --check acceptance/
+
   ci-and-deploy:
-    name: CI & Deploy
+    name: Build & Deploy
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ghcr.io/preraku/atbatwatch
+      BASE_IMAGE: ghcr.io/preraku/atbatwatch-base
+      CRANE_VERSION: v0.22.1
       SHOULD_DEPLOY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
       REFRESH_IMAGES: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Go vet and build
-        run: |
-          mkdir -p .build
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o .build/atbatwatch ./cmd/atbatwatch
-
-      - uses: astral-sh/setup-uv@v8.1.0
-        if: github.event_name != 'schedule'
-        with:
-          enable-cache: true
-
-      - name: Lint acceptance tests & scripts
-        if: github.event_name != 'schedule'
+      - name: Go vet, build, and shellcheck
         run: |
           shellcheck deploy/*.sh
-          uv sync --group dev --no-install-project
-          uv run --no-project ruff check acceptance/
-          uv run --no-project ruff format --check acceptance/
+          mkdir -p .build/usr/local/bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o .build/usr/local/bin/atbatwatch ./cmd/atbatwatch
+          chmod 0755 .build/usr/local/bin/atbatwatch
 
       - name: Detect deploy changes
         id: changes
@@ -60,12 +68,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           APP_CHANGED="false"
+          BASE_CHANGED="false"
           MIGRATE_FILES_CHANGED="false"
           MIGRATE_IMAGE_CHANGED="false"
           INFRA_CHANGED="false"
 
           if [[ "$REFRESH_IMAGES" == "true" ]]; then
             APP_CHANGED="true"
+            BASE_CHANGED="true"
             INFRA_CHANGED="true"
           else
             LAST_SHA=$(curl -sf \
@@ -92,8 +102,11 @@ jobs:
               MIGRATE_FILES_CHANGED="true"
               INFRA_CHANGED="true"
             else
-              if echo "$CHANGED" | grep -qE '^(cmd/|internal/|go\.mod$|go\.sum$|docker/app(\.prebuilt)?\.Dockerfile$)'; then
+              if echo "$CHANGED" | grep -qE '^(cmd/|internal/|go\.mod$|go\.sum$|docker/app(\.base)?\.Dockerfile$)'; then
                 APP_CHANGED="true"
+              fi
+              if echo "$CHANGED" | grep -qE '^docker/app\.base\.Dockerfile$'; then
+                BASE_CHANGED="true"
               fi
               if echo "$CHANGED" | grep -qE '^(migrations/|alembic\.ini$)'; then
                 MIGRATE_FILES_CHANGED="true"
@@ -114,28 +127,41 @@ jobs:
 
           {
             echo "app_changed=${APP_CHANGED}"
+            echo "base_changed=${BASE_CHANGED}"
             echo "migrate_files_changed=${MIGRATE_FILES_CHANGED}"
             echo "migrate_image_changed=${MIGRATE_IMAGE_CHANGED}"
             echo "infra_changed=${INFRA_CHANGED}"
             echo "need_ssh=${NEED_SSH}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Deploy plan: refresh=${REFRESH_IMAGES} app=${APP_CHANGED} migrate_files=${MIGRATE_FILES_CHANGED} migrate_image=${MIGRATE_IMAGE_CHANGED} infra=${INFRA_CHANGED} ssh=${NEED_SSH}"
+          echo "Deploy plan: refresh=${REFRESH_IMAGES} app=${APP_CHANGED} base=${BASE_CHANGED} migrate_files=${MIGRATE_FILES_CHANGED} migrate_image=${MIGRATE_IMAGE_CHANGED} infra=${INFRA_CHANGED} ssh=${NEED_SSH}"
 
-      - name: Build and push image to GHCR
+      - name: Push image to GHCR
         if: steps.changes.outputs.app_changed == 'true'
         env:
           GHCR_TOKEN: ${{ github.token }}
+          BASE_CHANGED: ${{ steps.changes.outputs.base_changed }}
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
-          echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
-          BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker build \
-            --file docker/app.prebuilt.Dockerfile \
-            --tag "${IMAGE}:latest" \
-            --tag "${IMAGE}:sha-${SHORT_SHA}" \
-            .build
-          docker push "${IMAGE}:latest"
-          docker push "${IMAGE}:sha-${SHORT_SHA}"
+          curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
+            | tar -xz -C .build crane
+          .build/crane auth login ghcr.io -u "${GITHUB_ACTOR}" -p "${GHCR_TOKEN}"
+
+          if [[ "$BASE_CHANGED" == "true" || "$REFRESH_IMAGES" == "true" ]] || ! .build/crane manifest "${BASE_IMAGE}:latest" >/dev/null 2>&1; then
+            echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker build --pull \
+              --file docker/app.base.Dockerfile \
+              --tag "${BASE_IMAGE}:latest" \
+              .
+            docker push "${BASE_IMAGE}:latest"
+          fi
+
+          tar --owner=0 --group=0 -C .build -cf .build/layer.tar usr/local/bin/atbatwatch
+          .build/crane append \
+            --base "${BASE_IMAGE}:latest" \
+            --new_layer .build/layer.tar \
+            --new_tag "${IMAGE}:latest"
+          .build/crane tag "${IMAGE}:latest" "sha-${SHORT_SHA}"
 
       - name: Deploy to Hetzner CX22
         if: steps.changes.outputs.need_ssh == 'true'

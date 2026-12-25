@@ -437,6 +437,9 @@ func runFanout() error {
 		default:
 		}
 
+		stopClose := context.AfterFunc(ctx, func() {
+			_ = rdb.Close()
+		})
 		results, err := rdb.XReadGroup(ctx, &goredis.XReadGroupArgs{
 			Group:    fanoutGroup,
 			Consumer: consumer,
@@ -444,6 +447,10 @@ func runFanout() error {
 			Count:    10,
 			Block:    readBlock,
 		}).Result()
+		if !stopClose() {
+			log.Println("Fanout worker shutting down.")
+			return nil
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				log.Println("Fanout worker shutting down.")
