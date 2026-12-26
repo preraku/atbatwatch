@@ -57,7 +57,7 @@ jobs:
       - name: Run acceptance suite
         run: |
           uv sync --group dev --no-install-project
-          APP_BUILD_CONTEXT=.build APP_DOCKERFILE=docker/app.prebuilt.Dockerfile \
+          APP_BUILD_CONTEXT=.build APP_DOCKERFILE=../docker/app.prebuilt.Dockerfile \
             docker compose -f docker-compose.acceptance.yml up -d --build --wait
           uv run --no-project pytest acceptance/ -v
 
