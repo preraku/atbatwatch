@@ -48,36 +48,46 @@
     <label for="password">Password</label>
     <input id="password" type="password" autocomplete="new-password" required>
 
-    <label for="webhook">Discord webhook URL</label>
-    <p class="note">Notifications are sent to this webhook. Create one in your Discord server under Server Settings → Integrations → Webhooks.</p>
-    <input id="webhook" type="url" placeholder="https://discord.com/api/webhooks/..." required>
+    <label for="webhook">Discord webhook URL (optional)</label>
+    <p class="note">Add a Discord webhook now or later in Account settings. Create one in your Discord server under Server Settings → Integrations → Webhooks.</p>
+    <input id="webhook" type="url" placeholder="https://discord.com/api/webhooks/...">
 
-    <button type="submit">Create account</button>
+    <button id="submit-btn" type="submit">Create account</button>
     <p class="err" id="err" hidden></p>
   </form>
   <p style="margin-top:24px;font-size:0.85rem;">Already have an account? <a href="login.html">Log in</a></p>
 
   <script type="module">
-    import { setToken, request } from "./api.js";
+    import { setToken, token, request } from "./api.js";
     import { initTheme } from "./theme.js";
 
     initTheme();
 
+    if (token()) location.href = "dashboard.html";
+
+    const submitBtn = document.getElementById("submit-btn");
     document.getElementById("form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (submitBtn.disabled) return;
       const errEl = document.getElementById("err");
       errEl.hidden = true;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Creating account…";
       try {
-        const data = await request("POST", "/auth/signup", {
+        const payload = {
           email: document.getElementById("email").value.trim(),
           password: document.getElementById("password").value,
-          discord_webhook: document.getElementById("webhook").value.trim(),
-        });
+        };
+        const webhook = document.getElementById("webhook").value.trim();
+        if (webhook) payload.discord_webhook = webhook;
+        const data = await request("POST", "/auth/signup", payload);
         setToken(data.token);
         location.href = "dashboard.html";
       } catch (err) {
         errEl.textContent = err.message;
         errEl.hidden = false;
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Create account";
       }
     });
   </script>

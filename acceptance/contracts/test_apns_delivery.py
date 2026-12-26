@@ -208,3 +208,137 @@ async def test_device_token_not_for_topic_is_cleared_and_not_retried(
 
     run_worker("delivery", "delivery-once")
     assert len(webhook_capture.get_captured(device_token=token)) == 1
+
+
+async def test_apns_headers_include_expiration_and_collapse_id(
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker
+):
+    """APNs pushes set a future apns-expiration and a per-game/player collapse ID."""
+    import time
+
+    token = uuid.uuid4().hex + uuid.uuid4().hex
+    _, auth = await _signup(http)
+    await _register_and_follow(http, auth, token)
+    _configure_stub(mlb_stub)
+
+    before = int(time.time())
+    _run_pipeline(run_worker)
+
+    captured = webhook_capture.get_captured(device_token=token)
+    assert len(captured) == 1
+    headers = captured[0]["headers"]
+    assert headers.get("apns-collapse-id") == f"{_GAME_PK}-{_BATTER_ID}"
+    exp = int(headers["apns-expiration"])
+    assert exp > before + 60, f"Expected future apns-expiration, got {exp} vs {before}"
+
+
+async def test_dual_channel_flaky_apns_retries_without_duplicating_discord(
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker, start_worker
+):
+    """If Discord succeeds while APNs transiently returns 503, the retry sends
+    only APNs without duplicating the Discord notification."""
+    import time
+
+    from acceptance.conftest import _WEBHOOK_CAPTURE_INTERNAL
+
+    webhook_id = str(uuid.uuid4())
+    token = "flaky-" + uuid.uuid4().hex
+    email, auth = await _signup(
+        http, discord_webhook=f"{_WEBHOOK_CAPTURE_INTERNAL}/hooks/{webhook_id}"
+    )
+    await _register_and_follow(http, auth, token)
+    _configure_stub(mlb_stub)
+
+    run_worker("poller", "poll-once")
+    run_worker("fanout", "fanout-once")
+
+    with start_worker(
+        "run-delivery",
+        env={"PEL_MIN_IDLE_MS": "100", "PEL_RECLAIM_INTERVAL_MS": "100"},
+    ):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            apns_calls = webhook_capture.get_captured(device_token=token)
+            if len(apns_calls) >= 2:
+                pending = await redis_client.xpending(
+                    "events:deliveries", "delivery-group"
+                )
+                if pending["pending"] == 0:
+                    break
+            time.sleep(0.03)
+
+    discord_calls = webhook_capture.get_captured(webhook_id=webhook_id)
+    apns_calls = webhook_capture.get_captured(device_token=token)
+    assert len(discord_calls) == 1, (
+        f"Expected exactly 1 Discord webhook POST, got {len(discord_calls)}"
+    )
+    assert len(apns_calls) == 2
+    assert apns_calls[0]["status"] == 503
+    assert apns_calls[1]["status"] == 200
+
+    row = await db.fetchrow(
+        """SELECT status, discord_sent, apns_sent FROM notification_log nl
+           JOIN users u ON u.user_id = nl.user_id WHERE u.email = $1""",
+        email,
+    )
+    assert row["status"] == "sent"
+    assert row["discord_sent"] is True
+    assert row["apns_sent"] is True
+
+    pending = await redis_client.xpending("events:deliveries", "delivery-group")
+    assert pending["pending"] == 0
+
+
+async def test_dual_channel_flaky_discord_retries_without_duplicating_apns(
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker, start_worker
+):
+    """If APNs succeeds while Discord transiently returns 500, the retry sends
+    only Discord without duplicating the APNs push."""
+    import time
+
+    from acceptance.conftest import _WEBHOOK_CAPTURE_INTERNAL
+
+    webhook_id = f"flaky-{uuid.uuid4()}"
+    token = uuid.uuid4().hex + uuid.uuid4().hex
+    email, auth = await _signup(
+        http, discord_webhook=f"{_WEBHOOK_CAPTURE_INTERNAL}/hooks/{webhook_id}"
+    )
+    await _register_and_follow(http, auth, token)
+    _configure_stub(mlb_stub)
+
+    run_worker("poller", "poll-once")
+    run_worker("fanout", "fanout-once")
+
+    with start_worker(
+        "run-delivery",
+        env={"PEL_MIN_IDLE_MS": "100", "PEL_RECLAIM_INTERVAL_MS": "100"},
+    ):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            discord_calls = webhook_capture.get_captured(webhook_id=webhook_id)
+            if len(discord_calls) >= 2:
+                pending = await redis_client.xpending(
+                    "events:deliveries", "delivery-group"
+                )
+                if pending["pending"] == 0:
+                    break
+            time.sleep(0.03)
+
+    discord_calls = webhook_capture.get_captured(webhook_id=webhook_id)
+    apns_calls = webhook_capture.get_captured(device_token=token)
+    assert len(apns_calls) == 1, f"Expected exactly 1 APNs push, got {len(apns_calls)}"
+    assert len(discord_calls) == 2
+    assert discord_calls[0]["status"] == 500
+    assert discord_calls[1]["status"] == 200
+
+    row = await db.fetchrow(
+        """SELECT status, discord_sent, apns_sent FROM notification_log nl
+           JOIN users u ON u.user_id = nl.user_id WHERE u.email = $1""",
+        email,
+    )
+    assert row["status"] == "sent"
+    assert row["discord_sent"] is True
+    assert row["apns_sent"] is True
+
+    pending = await redis_client.xpending("events:deliveries", "delivery-group")
+    assert pending["pending"] == 0

@@ -1,4 +1,5 @@
-const API = window.location.hostname === "localhost"
+const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+const API = isLocal
   ? "http://localhost:8000"
   : "https://api.atbatwatch.prerak.net";
 

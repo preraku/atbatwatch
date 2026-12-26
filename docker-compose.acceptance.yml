@@ -128,6 +128,14 @@ services:
       ARGON2_MEMORY_KB: "1024"
       ARGON2_ITERS: "1"
       ARGON2_THREADS: "1"
+      AUTH_IP_RATE_LIMIT_PER_MIN: "600"
+      APNS_BASE_URL: http://webhook-capture:9002
+      APNS_KEY_PATH: /apns_test_key.p8
+      APNS_KEY_ID: TESTKEY123
+      APNS_TEAM_ID: TESTTEAM12
+      APNS_TOPIC: com.prerak.upadhyaya.AtBatWatch
+    volumes:
+      - ./fixtures/apns_test_key.p8:/apns_test_key.p8:ro
     ports:
       - "127.0.0.1:8001:8000"
     depends_on:

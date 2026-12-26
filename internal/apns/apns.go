@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -177,10 +178,17 @@ type apnsError struct {
 	Reason string `json:"reason"`
 }
 
-// Send delivers an alert push to one device token. Returns ErrUnregistered
-// (wrapped) when APNs reports the token is gone; other non-2xx responses are
-// returned as generic errors.
+// Send delivers an alert push to one device token without a collapse ID.
+// Returns ErrUnregistered (wrapped) when APNs reports the token is gone; other
+// non-2xx responses are returned as generic errors.
 func (c *Client) Send(ctx context.Context, deviceToken, text, deepLinkURL string) error {
+	return c.SendWithOptions(ctx, deviceToken, text, deepLinkURL, "")
+}
+
+// SendWithOptions delivers an alert push to one device token with an expiration
+// window (5 minutes) and an optional apns-collapse-id header so newer alerts
+// (e.g. AT BAT) replace stale ones (e.g. ON DECK) for the same player/game.
+func (c *Client) SendWithOptions(ctx context.Context, deviceToken, text, deepLinkURL, collapseID string) error {
 	bearerTok, err := c.bearer()
 	if err != nil {
 		return err
@@ -199,6 +207,10 @@ func (c *Client) Send(ctx context.Context, deviceToken, text, deepLinkURL string
 	req.Header.Set("apns-topic", c.topic)
 	req.Header.Set("apns-push-type", "alert")
 	req.Header.Set("apns-priority", "10")
+	req.Header.Set("apns-expiration", strconv.FormatInt(c.currentTime().Add(5*time.Minute).Unix(), 10))
+	if collapseID != "" {
+		req.Header.Set("apns-collapse-id", collapseID)
+	}
 	req.Header.Set("content-type", "application/json")
 
 	resp, err := c.http.Do(req)

@@ -45,7 +45,7 @@
     <label for="password">Password</label>
     <input id="password" type="password" autocomplete="current-password" required>
 
-    <button type="submit">Log in</button>
+    <button id="submit-btn" type="submit">Log in</button>
     <p class="err" id="err" hidden></p>
   </form>
   <p style="margin-top:24px;font-size:0.85rem;">No account? <a href="signup.html">Sign up</a></p>
@@ -58,10 +58,14 @@
 
     if (token()) location.href = "dashboard.html";
 
+    const submitBtn = document.getElementById("submit-btn");
     document.getElementById("form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (submitBtn.disabled) return;
       const errEl = document.getElementById("err");
       errEl.hidden = true;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Logging in…";
       try {
         const data = await request("POST", "/auth/login", {
           email: document.getElementById("email").value.trim(),
@@ -72,6 +76,8 @@
       } catch (err) {
         errEl.textContent = err.message;
         errEl.hidden = false;
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Log in";
       }
     });
   </script>

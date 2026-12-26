@@ -35,6 +35,7 @@ async def test_users_columns(db):
         "password_hash",
         "notification_target_type",
         "notification_target_id",
+        "token_version",
         "created_at",
     } <= cols
 
@@ -63,7 +64,16 @@ async def test_notification_log_columns(db):
         "WHERE table_schema = 'public' AND table_name = 'notification_log'"
     )
     cols = {r["column_name"] for r in rows}
-    assert {"id", "event_id", "user_id", "player_id", "state", "status"} <= cols
+    assert {
+        "id",
+        "event_id",
+        "user_id",
+        "player_id",
+        "state",
+        "status",
+        "discord_sent",
+        "apns_sent",
+    } <= cols
 
 
 # ---------------------------------------------------------------------------
@@ -181,3 +191,25 @@ async def test_notification_log_on_deck_lookup_index_exists(db):
     assert "(user_id, player_id, game_id, state)" in row["indexdef"], (
         f"Unexpected index definition: {row['indexdef']}"
     )
+
+
+async def test_hardening_indexes_exist(db):
+    """Indexes for notification pruning and device token transfers exist."""
+    sent_at_idx = await db.fetchrow(
+        "SELECT indexdef FROM pg_indexes "
+        "WHERE schemaname = 'public' AND tablename = 'notification_log' "
+        "AND indexname = 'ix_notification_log_sent_at'"
+    )
+    assert sent_at_idx is not None, (
+        "Expected index ix_notification_log_sent_at on notification_log"
+    )
+    assert "(sent_at)" in sent_at_idx["indexdef"]
+
+    device_idx = await db.fetchrow(
+        "SELECT indexdef FROM pg_indexes "
+        "WHERE schemaname = 'public' AND tablename = 'users' "
+        "AND indexname = 'ix_users_device_token'"
+    )
+    assert device_idx is not None, "Expected index ix_users_device_token on users"
+    assert "(device_token)" in device_idx["indexdef"]
+    assert "WHERE (device_token IS NOT NULL)" in device_idx["indexdef"]

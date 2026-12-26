@@ -36,18 +36,23 @@ const (
 	defaultReclaimInterval       = 30 * time.Second
 	defaultMaxDeliveryAttempts   = 5
 	defaultDeliveryConcurrency   = 20
-	defaultDBMaxConns            = 20
-	defaultLogRetentionDays      = 7
-	dlqMaxLen                    = int64(1000)
-	batchTimeout                 = 60 * time.Second
-	finalizeTimeout              = 5 * time.Second
-	maxInlineRetryAfter          = 5 * time.Second
-	stalePendingClaimSeconds     = 30
-	pruneBatchSize               = 5000
-	pruneInterval                = 24 * time.Hour
+	defaultDBMaxConns          = 20
+	defaultLogRetentionDays    = 7
+	defaultMaxAgeSeconds       = 600
+	dlqMaxLen                  = int64(1000)
+	batchTimeout               = 60 * time.Second
+	finalizeTimeout            = 5 * time.Second
+	maxInlineRetryAfter        = 5 * time.Second
+	stalePendingClaimSeconds   = 30
+	pruneBatchSize             = 5000
+	pruneInterval              = 24 * time.Hour
+	streamMetricsInterval      = 30 * time.Second
 )
 
-var errPermanentWebhook = errors.New("permanent webhook error")
+var (
+	errPermanentWebhook = errors.New("permanent webhook error")
+	errWebhookGone      = errors.New("webhook deleted or unauthorized")
+)
 
 var webhookClient = &http.Client{
 	Timeout: 10 * time.Second,
@@ -86,6 +91,17 @@ var (
 	apnsDeliveredTotal = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "apns_notifications_delivered_total",
 		Help: "Total APNs push notifications successfully delivered.",
+	})
+
+	apnsRequestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "apns_requests_total",
+		Help: "Total APNs push attempts by status.",
+	}, []string{"status"})
+
+	apnsRequestDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "apns_request_duration_seconds",
+		Help:    "APNs push call latency.",
+		Buckets: prometheus.DefBuckets,
 	})
 )
 
@@ -376,6 +392,34 @@ type notifPrefs struct {
 	notifyOnDeck bool
 }
 
+func startStreamGaugeTicker(ctx context.Context, rdb *goredis.Client) {
+	update := func() {
+		gCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		for _, stream := range []string{deliveriesStream, deliveriesDLQ} {
+			if n, err := rdb.XLen(gCtx, stream).Result(); err == nil {
+				metrics.RedisStreamLength.WithLabelValues(stream).Set(float64(n))
+			}
+		}
+		if summary, err := rdb.XPending(gCtx, deliveriesStream, deliveryGroup).Result(); err == nil && summary != nil {
+			metrics.RedisStreamPending.WithLabelValues(deliveriesStream, deliveryGroup).Set(float64(summary.Count))
+		}
+	}
+	update()
+	go func() {
+		ticker := time.NewTicker(streamMetricsInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				update()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
 // hasPriorOnDeckNotif returns true if the user already received an on_deck
 // notification for this player in this game — used to detect the game-start edge case.
 func hasPriorOnDeckNotif(ctx context.Context, pool *pgxpool.Pool, userID, playerID int64, gameID string) (bool, error) {
@@ -383,7 +427,7 @@ func hasPriorOnDeckNotif(ctx context.Context, pool *pgxpool.Pool, userID, player
 	err := pool.QueryRow(ctx,
 		`SELECT EXISTS(
 			SELECT 1 FROM notification_log
-			WHERE user_id=$1 AND player_id=$2 AND game_id=$3 AND state='on_deck' AND status='sent'
+			WHERE user_id=$1 AND player_id=$2 AND game_id=$3 AND state='on_deck' AND status IN ('sent', 'partial')
 		)`,
 		userID, playerID, gameID,
 	).Scan(&exists)
@@ -419,6 +463,17 @@ func clearDeviceToken(ctx context.Context, pool *pgxpool.Pool, userID int64, tok
 	return err
 }
 
+// clearDiscordWebhook drops a Discord webhook URL that returned 401/404/410.
+// Matching on the URL guards against clobbering a newer webhook saved concurrently.
+func clearDiscordWebhook(ctx context.Context, pool *pgxpool.Pool, userID int64, webhookURL string) error {
+	_, err := pool.Exec(ctx,
+		`UPDATE users SET notification_target_id=NULL, notification_target_type=NULL
+		 WHERE user_id=$1 AND notification_target_id=$2`,
+		userID, webhookURL,
+	)
+	return err
+}
+
 type claimResult int
 
 const (
@@ -428,37 +483,55 @@ const (
 )
 
 // claimDelivery atomically reserves (event_id, user_id) in notification_log
-// with status='pending' before sending outbound HTTP/APNs requests.
-func claimDelivery(ctx context.Context, pool *pgxpool.Pool, eventID string, userID, playerID int64, state, gameID string) (claimResult, error) {
+// with status='pending' before sending outbound HTTP/APNs requests, returning
+// which channels have already succeeded on a prior partial attempt.
+func claimDelivery(ctx context.Context, pool *pgxpool.Pool, eventID string, userID, playerID int64, state, gameID string) (claimResult, bool, bool, error) {
 	var id int64
 	err := pool.QueryRow(ctx,
-		`INSERT INTO notification_log (event_id, user_id, player_id, state, status, game_id)
-		 VALUES ($1, $2, $3, $4, 'pending', $5)
+		`INSERT INTO notification_log (event_id, user_id, player_id, state, status, game_id, discord_sent, apns_sent)
+		 VALUES ($1, $2, $3, $4, 'pending', $5, false, false)
 		 ON CONFLICT ON CONSTRAINT uq_notification_log_event_user DO NOTHING
 		 RETURNING id`,
 		eventID, userID, playerID, state, gameID,
 	).Scan(&id)
 	if err == nil {
-		return claimAcquired, nil
+		return claimAcquired, false, false, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return claimInFlight, err
+		return claimInFlight, false, false, err
 	}
 
 	var status string
 	var sentAt time.Time
+	var discordSent, apnsSent bool
 	err = pool.QueryRow(ctx,
-		`SELECT status, sent_at FROM notification_log WHERE event_id=$1 AND user_id=$2`,
+		`SELECT status, sent_at, discord_sent, apns_sent FROM notification_log WHERE event_id=$1 AND user_id=$2`,
 		eventID, userID,
-	).Scan(&status, &sentAt)
+	).Scan(&status, &sentAt, &discordSent, &apnsSent)
 	if err != nil {
-		return claimInFlight, err
+		return claimInFlight, false, false, err
 	}
 	if status == "sent" {
-		return claimAlreadySent, nil
+		return claimAlreadySent, true, true, nil
+	}
+	if status == "partial" {
+		err = pool.QueryRow(ctx,
+			`UPDATE notification_log
+			 SET status = 'pending', sent_at = NOW()
+			 WHERE event_id=$1 AND user_id=$2 AND status='partial'
+			 RETURNING id`,
+			eventID, userID,
+		).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return claimInFlight, false, false, nil
+		}
+		if err != nil {
+			return claimInFlight, false, false, err
+		}
+		return claimAcquired, discordSent, apnsSent, nil
 	}
 	if time.Since(sentAt) < stalePendingClaimSeconds*time.Second {
-		return claimInFlight, nil
+		return claimInFlight, false, false, nil
 	}
 	err = pool.QueryRow(ctx,
 		`UPDATE notification_log
@@ -469,18 +542,30 @@ func claimDelivery(ctx context.Context, pool *pgxpool.Pool, eventID string, user
 		eventID, userID, stalePendingClaimSeconds,
 	).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return claimInFlight, nil
+		return claimInFlight, false, false, nil
 	}
 	if err != nil {
-		return claimInFlight, err
+		return claimInFlight, false, false, err
 	}
-	return claimAcquired, nil
+	return claimAcquired, discordSent, apnsSent, nil
 }
 
-func markSent(ctx context.Context, pool *pgxpool.Pool, eventID string, userID int64) error {
+func markSent(ctx context.Context, pool *pgxpool.Pool, eventID string, userID int64, discordSent, apnsSent bool) error {
 	_, err := pool.Exec(ctx,
-		`UPDATE notification_log SET status='sent', sent_at=NOW() WHERE event_id=$1 AND user_id=$2`,
-		eventID, userID,
+		`UPDATE notification_log
+		 SET status='sent', discord_sent=$3, apns_sent=$4, sent_at=NOW()
+		 WHERE event_id=$1 AND user_id=$2`,
+		eventID, userID, discordSent, apnsSent,
+	)
+	return err
+}
+
+func markPartial(ctx context.Context, pool *pgxpool.Pool, eventID string, userID int64, discordSent, apnsSent bool) error {
+	_, err := pool.Exec(ctx,
+		`UPDATE notification_log
+		 SET status='partial', discord_sent=$3, apns_sent=$4, sent_at=NOW()
+		 WHERE event_id=$1 AND user_id=$2`,
+		eventID, userID, discordSent, apnsSent,
 	)
 	return err
 }
@@ -559,6 +644,9 @@ func postWebhook(ctx context.Context, webhookURL string, payload discordPayload)
 		status := resp.StatusCode
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		resp.Body.Close()
+		if status == http.StatusUnauthorized || status == http.StatusNotFound || status == http.StatusGone {
+			return fmt.Errorf("webhook returned %d: %w: %w", status, errWebhookGone, errPermanentWebhook)
+		}
 		if (status >= 300 && status < 400) ||
 			(status >= 400 && status < 500 &&
 				status != http.StatusRequestTimeout &&
@@ -578,6 +666,27 @@ func ackDetached(rdb *goredis.Client, msgID string) {
 	}
 }
 
+func parseOccurredAt(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func deliveryMaxAge() time.Duration {
+	secs := envIntAllowZero("DELIVERY_MAX_AGE_SECONDS", defaultMaxAgeSeconds)
+	if secs <= 0 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
+}
+
 // processOne handles a single delivery message.
 func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, msgID string, fields map[string]interface{}) {
 	eventID := str(fields["event_id"])
@@ -588,6 +697,16 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 	webhookURL := str(fields["webhook_url"])
 	deviceToken := str(fields["device_token"])
 	devicePlatform := str(fields["device_platform"])
+
+	if maxAge := deliveryMaxAge(); maxAge > 0 {
+		if occurredAt, ok := parseOccurredAt(str(fields["occurred_at"])); ok && time.Since(occurredAt) > maxAge {
+			log.Printf("delivery: dropping stale msg %s (event %s, age %s > %s)",
+				msgID, eventID, time.Since(occurredAt).Round(time.Second), maxAge)
+			deliveryErrorsTotal.WithLabelValues("stale").Inc()
+			ackDetached(rdb, msgID)
+			return
+		}
+	}
 
 	notifyAtBat, errAB := strconv.ParseBool(str(fields["notify_at_bat"]))
 	notifyOnDeck, errOD := strconv.ParseBool(str(fields["notify_on_deck"]))
@@ -623,7 +742,7 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 		return
 	}
 
-	claim, err := claimDelivery(ctx, pool, eventID, userID, playerID, state, gameID)
+	claim, discordAlreadySent, apnsAlreadySent, err := claimDelivery(ctx, pool, eventID, userID, playerID, state, gameID)
 	if err != nil {
 		log.Printf("idempotency claim failed for msg %s: %v", msgID, err)
 		return
@@ -644,7 +763,7 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 		wg                          sync.WaitGroup
 	)
 
-	if sendDiscord {
+	if sendDiscord && !discordAlreadySent {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -652,7 +771,15 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 				Embeds: []discordEmbed{{Title: title, URL: mlbURL, Color: color}},
 			}
 			if err := postWebhook(ctx, webhookURL, payload); err != nil {
-				if errors.Is(err, errPermanentWebhook) {
+				if errors.Is(err, errWebhookGone) {
+					log.Printf("Discord webhook gone for user %d; clearing: %v", userID, err)
+					deliveryErrorsTotal.WithLabelValues("webhook_permanent").Inc()
+					clearCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
+					if cErr := clearDiscordWebhook(clearCtx, pool, userID, webhookURL); cErr != nil {
+						log.Printf("clear discord webhook for user %d: %v", userID, cErr)
+					}
+					cancel()
+				} else if errors.Is(err, errPermanentWebhook) {
 					log.Printf("Permanent Discord delivery failure for user %d: %v", userID, err)
 					deliveryErrorsTotal.WithLabelValues("webhook_permanent").Inc()
 				} else {
@@ -667,21 +794,29 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 		}()
 	}
 
-	if sendAPNs {
+	if sendAPNs && !apnsAlreadySent {
+		collapseID := ""
+		if gameID != "" && gameID != "0" && playerID != 0 {
+			collapseID = fmt.Sprintf("%s-%d", gameID, playerID)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			err := apnsClient.Send(ctx, deviceToken, title, mlbURL)
+			start := time.Now()
+			err := apnsClient.SendWithOptions(ctx, deviceToken, title, mlbURL, collapseID)
 			if errors.Is(err, apns.ErrExpiredProviderToken) {
-				err = apnsClient.Send(ctx, deviceToken, title, mlbURL)
+				err = apnsClient.SendWithOptions(ctx, deviceToken, title, mlbURL, collapseID)
 			}
+			apnsRequestDuration.Observe(time.Since(start).Seconds())
 			switch {
 			case err == nil:
+				apnsRequestsTotal.WithLabelValues("ok").Inc()
 				apnsDeliveredTotal.Inc()
 				apnsOK = true
 			case errors.Is(err, apns.ErrUnregistered):
 				// Permanent: app uninstalled, token rotated, or wrong topic/env.
 				// Drop the token and don't hold the message for retry.
+				apnsRequestsTotal.WithLabelValues("unregistered").Inc()
 				log.Printf("APNs token unregistered for user %d; clearing", userID)
 				deliveryErrorsTotal.WithLabelValues("apns_unregistered").Inc()
 				clearCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
@@ -690,9 +825,11 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 				}
 				cancel()
 			case errors.Is(err, apns.ErrPermanent):
+				apnsRequestsTotal.WithLabelValues("permanent").Inc()
 				log.Printf("Permanent APNs delivery failure for user %d: %v", userID, err)
 				deliveryErrorsTotal.WithLabelValues("apns_permanent").Inc()
 			default:
+				apnsRequestsTotal.WithLabelValues("error").Inc()
 				log.Printf("APNs delivery failed for user %d: %v", userID, err)
 				deliveryErrorsTotal.WithLabelValues("apns").Inc()
 				apnsTransient = true
@@ -702,27 +839,28 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 
 	wg.Wait()
 
-	successes, transientFailures := 0, 0
-	if discordOK {
-		successes++
-	}
-	if apnsOK {
-		successes++
-	}
-	if discordTransient {
-		transientFailures++
-	}
-	if apnsTransient {
-		transientFailures++
-	}
+	discordDelivered := discordAlreadySent || discordOK
+	apnsDelivered := apnsAlreadySent || apnsOK
+	anySent := discordDelivered || apnsDelivered
+	anyTransient := discordTransient || apnsTransient
 
 	// Finalize with a detached context so a batch timeout or shutdown occurring
 	// right after an outbound HTTP/APNs success never drops log persistence or XAck.
 	finalizeCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
 	defer cancel()
 
-	if successes > 0 {
-		if err := markSent(finalizeCtx, pool, eventID, userID); err != nil {
+	if anyTransient && anySent {
+		// One channel succeeded and another failed transiently: persist which
+		// channel already went out and leave the message pending for retry.
+		if err := markPartial(finalizeCtx, pool, eventID, userID, discordDelivered, apnsDelivered); err != nil {
+			log.Printf("markPartial failed for msg %s: %v", msgID, err)
+			deliveryErrorsTotal.WithLabelValues("db").Inc()
+		}
+		return
+	}
+
+	if anySent {
+		if err := markSent(finalizeCtx, pool, eventID, userID, discordDelivered, apnsDelivered); err != nil {
 			log.Printf("markSent failed for msg %s: %v", msgID, err)
 			deliveryErrorsTotal.WithLabelValues("db").Inc()
 		}
@@ -737,9 +875,8 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 		deliveryErrorsTotal.WithLabelValues("db").Inc()
 	}
 
-	// Retry (no ACK) only when nothing was delivered and at least one channel
-	// failed transiently.
-	if transientFailures > 0 {
+	// Retry (no ACK) only when at least one channel failed transiently.
+	if anyTransient {
 		return
 	}
 
@@ -869,7 +1006,29 @@ func runDelivery() error {
 	}
 
 	ensureGroup(ctx, rdb)
+	startStreamGaugeTicker(ctx, rdb)
 	reclaimPEL(ctx, pool, rdb, consumer, minIdle, maxAttempts, concurrency)
+
+	if concurrency <= 0 {
+		concurrency = defaultDeliveryConcurrency
+	}
+	jobs := make(chan goredis.XMessage, concurrency)
+	var workersWG sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		workersWG.Add(1)
+		go func() {
+			defer workersWG.Done()
+			for msg := range jobs {
+				msgCtx, cancel := context.WithTimeout(ctx, batchTimeout)
+				processOne(msgCtx, pool, rdb, msg.ID, msg.Values)
+				cancel()
+			}
+		}()
+	}
+	defer func() {
+		close(jobs)
+		workersWG.Wait()
+	}()
 
 	ticker := time.NewTicker(reclaimInterval)
 	defer ticker.Stop()
@@ -934,14 +1093,15 @@ func runDelivery() error {
 			}
 			continue
 		}
-		var msgs []goredis.XMessage
 		for _, stream := range results {
-			msgs = append(msgs, stream.Messages...)
-		}
-		if len(msgs) > 0 {
-			batchCtx, cancel := context.WithTimeout(ctx, batchTimeout)
-			processBatch(batchCtx, pool, rdb, consumer, msgs, concurrency)
-			cancel()
+			for _, msg := range stream.Messages {
+				select {
+				case jobs <- msg:
+				case <-ctx.Done():
+					log.Println("Delivery worker shutting down.")
+					return nil
+				}
+			}
 		}
 	}
 }

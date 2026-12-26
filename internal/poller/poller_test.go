@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -687,11 +688,62 @@ func TestPollInterval(t *testing.T) {
 			t.Fatalf("got %v, want 50ms", got)
 		}
 	})
-	t.Run("invalid values fall back", func(t *testing.T) {
+		t.Run("invalid values fall back", func(t *testing.T) {
 		t.Setenv("POLL_INTERVAL_MS", "-5")
 		t.Setenv("POLL_INTERVAL_SECONDS", "0")
 		if got := pollInterval(); got != 10*time.Second {
 			t.Fatalf("got %v, want 10s", got)
 		}
 	})
+}
+
+func TestPollIterationKeepsTimecodeWhenRedisFails(t *testing.T) {
+	srv := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/schedule":
+			_, _ = w.Write([]byte(`{
+				"dates": [{
+					"games": [{
+						"gamePk": 333,
+						"status": {"abstractGameState": "Live"},
+						"teams": {"home": {"team": {"id": 1, "name": "H"}}, "away": {"team": {"id": 2, "name": "A"}}}
+					}]
+				}]
+			}`))
+		case "/api/v1.1/game/333/feed/live":
+			_, _ = w.Write([]byte(`{
+				"metaData": {"timeStamp": "ts_new"},
+				"gameData": {"status": {"detailedState": "In Progress"}},
+				"liveData": {"linescore": {"currentInning": 1, "isTopInning": true, "outs": 0, "offense": {"batter": {"id": 999, "fullName": "Test Batter"}}}}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Unreachable Redis triggers a transient processGame error.
+	badRDB := goredis.NewClient(&goredis.Options{
+		Addr:        "127.0.0.1:1",
+		DialTimeout: 50 * time.Millisecond,
+		MaxRetries:  0,
+	})
+	defer badRDB.Close()
+
+	timecodes := make(map[int]string)
+	gameFeeds := make(map[int]*liveFeedResponse)
+	_, hasLive, err := pollIterationWithState(context.Background(), srv.URL, badRDB, timecodes, gameFeeds, nil)
+	if err != nil {
+		t.Fatalf("unexpected iteration error: %v", err)
+	}
+	if !hasLive {
+		t.Fatal("expected hasLive=true")
+	}
+	if _, exists := timecodes[333]; exists {
+		t.Fatalf("timecode should not advance when processGame fails, got %q", timecodes[333])
+	}
+	if _, exists := gameFeeds[333]; exists {
+		t.Fatal("gameFeeds should not update when processGame fails")
+	}
 }

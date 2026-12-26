@@ -94,6 +94,57 @@ var terminalStatuses = map[string]bool{
 	"Suspended":       true,
 }
 
+var terminalPrefixes = []string{
+	"Postponed",
+	"Cancelled",
+	"Suspended",
+	"Completed Early",
+	"Final",
+	"Game Over",
+}
+
+var nonLivePrefixes = []string{
+	"Delayed Start",
+	"Postponed",
+	"Cancelled",
+	"Suspended",
+	"Completed Early",
+	"Final",
+	"Game Over",
+}
+
+func isTerminalStatus(s string) bool {
+	if terminalStatuses[s] {
+		return true
+	}
+	for _, prefix := range terminalPrefixes {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonLiveState(s string) bool {
+	if nonLiveStates[s] {
+		return true
+	}
+	for _, prefix := range nonLivePrefixes {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBatterOrOnDeckPath(path string) bool {
+	return path == "/liveData/linescore/offense" ||
+		path == "/liveData/linescore/offense/batter" ||
+		path == "/liveData/linescore/offense/onDeck" ||
+		strings.HasPrefix(path, "/liveData/linescore/offense/batter/") ||
+		strings.HasPrefix(path, "/liveData/linescore/offense/onDeck/")
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -562,7 +613,7 @@ pollLoop:
 
 			var (
 				liveData      *liveFeedResponse
-				newTS         string
+				nextTS        string
 				shouldProcess bool
 				pollErr       error
 			)
@@ -575,41 +626,42 @@ pollLoop:
 					return
 				}
 				shouldProcess = true
-				mu.Lock()
-				timecodes[g.GamePK] = liveData.MetaData.TimeStamp
-				if gameFeeds != nil {
-					gameFeeds[g.GamePK] = liveData
-				}
-				mu.Unlock()
+				nextTS = liveData.MetaData.TimeStamp
 			} else {
 				// Subsequent polls: fetch diffPatch
-				liveData, newTS, shouldProcess, pollErr = getDiffPatchWithState(ctx, baseURL, g.GamePK, ts, cachedFeed)
+				liveData, nextTS, shouldProcess, pollErr = getDiffPatchWithState(ctx, baseURL, g.GamePK, ts, cachedFeed)
 				if pollErr != nil {
 					log.Printf("Poller error for game %d: %v", g.GamePK, pollErr)
 					return
 				}
+			}
+
+			if liveData != nil && isTerminalStatus(liveData.GameData.Status.DetailedState) {
+				schedCache.invalidate()
+			}
+
+			commitState := func() {
 				mu.Lock()
-				timecodes[g.GamePK] = newTS
+				timecodes[g.GamePK] = nextTS
 				if gameFeeds != nil && liveData != nil {
 					gameFeeds[g.GamePK] = liveData
 				}
 				mu.Unlock()
 			}
 
-			if liveData != nil && terminalStatuses[liveData.GameData.Status.DetailedState] {
-				schedCache.invalidate()
-			}
-
 			if !shouldProcess || liveData == nil {
+				commitState()
 				return // no offense or in-progress status change, nothing to process
 			}
 
 			n, procErr := processGame(ctx, rdb, g.GamePK, liveData, g)
 			if procErr != nil {
+				// Keep previous timecode/cached feed so the next poll retries this transition.
 				log.Printf("Poller error processing game %d: %v", g.GamePK, procErr)
 				pollErrorsTotal.WithLabelValues("process_game").Inc()
 				return
 			}
+			commitState()
 			if n > 0 {
 				log.Printf("Poller: game %d emitted %d transition(s).", g.GamePK, n)
 				transitionsEmittedTotal.Add(float64(n))
@@ -695,7 +747,7 @@ func getLiveGames(ctx context.Context, baseURL string) (live []GameInfo, nextSta
 
 	// Yesterday fallback: late games may still be live just after midnight ET.
 	if len(live) == 0 && nowET.Hour() < 6 {
-		yesterday := nowET.Add(-24 * time.Hour).Format("01/02/2006")
+		yesterday := nowET.AddDate(0, 0, -1).Format("01/02/2006")
 		yday, err := getSchedule(ctx, baseURL, yesterday)
 		if err != nil {
 			return nil, nil, err
@@ -714,7 +766,7 @@ func getLiveGames(ctx context.Context, baseURL string) (live []GameInfo, nextSta
 		// If today has no future eligible games, check tomorrow.
 		// A failure here is non-fatal: return nil nextStart and let the loop retry.
 		if nextStart == nil {
-			tomorrow := nowET.Add(24 * time.Hour).Format("01/02/2006")
+			tomorrow := nowET.AddDate(0, 0, 1).Format("01/02/2006")
 			tmw, tmwErr := getSchedule(ctx, baseURL, tomorrow)
 			if tmwErr != nil {
 				log.Printf("getLiveGames: could not fetch tomorrow's schedule (non-fatal): %v", tmwErr)
@@ -727,14 +779,26 @@ func getLiveGames(ctx context.Context, baseURL string) (live []GameInfo, nextSta
 	return live, nextStart, nil
 }
 
+const recentStartWindow = 6 * time.Hour
+
 // firstFutureStart returns the soonest GameTime that is after now and not terminal.
+// Non-terminal games whose scheduled time has passed within recentStartWindow
+// (e.g. Delayed Start, rain/ceremony delay, doubleheader Game 2) clamp to now so
+// adaptiveSleep stays at the normal polling interval instead of sleeping up to 2h.
 func firstFutureStart(games []GameInfo, now time.Time) *time.Time {
 	var soonest *time.Time
 	for _, g := range games {
-		if terminalStatuses[g.Status] || terminalStatuses[g.DetailedStatus] {
+		if isTerminalStatus(g.Status) || isTerminalStatus(g.DetailedStatus) {
 			continue
 		}
-		if g.GameTime.IsZero() || !g.GameTime.After(now) {
+		if g.GameTime.IsZero() {
+			continue
+		}
+		if !g.GameTime.After(now) {
+			if now.Sub(g.GameTime) <= recentStartWindow {
+				t := now
+				return &t
+			}
 			continue
 		}
 		if soonest == nil || g.GameTime.Before(*soonest) {
@@ -812,7 +876,7 @@ func applyDiffPatchToFeed(cached *liveFeedResponse, envelopes []diffEnvelope, st
 
 	for _, env := range envelopes {
 		for _, op := range env.Diff {
-			isOffense := strings.Contains(op.Path, "offense")
+			isOffense := isBatterOrOnDeckPath(op.Path)
 			isStatus := strings.HasPrefix(op.Path, "/gameData/status")
 			if isOffense {
 				sawOffenseOp = true
@@ -999,7 +1063,7 @@ func getDiffPatchWithState(ctx context.Context, baseURL string, gamePK int, star
 			newTS := startTimecode
 			for _, env := range envelopes {
 				for _, op := range env.Diff {
-					if strings.Contains(op.Path, "offense") || strings.HasPrefix(op.Path, "/gameData/status") {
+					if isBatterOrOnDeckPath(op.Path) || strings.HasPrefix(op.Path, "/gameData/status") {
 						needsFull = true
 						break
 					}
@@ -1109,7 +1173,7 @@ func processGame(ctx context.Context, rdb *goredis.Client, gamePK int, liveData 
 		}
 	}
 
-	if len(toEmit) == 0 && len(newState) == 0 {
+	if len(toEmit) == 0 {
 		return 0, nil
 	}
 
@@ -1141,7 +1205,7 @@ func isGameInProgress(liveData *liveFeedResponse) bool {
 	if detailed == "" {
 		return false
 	}
-	return !nonLiveStates[detailed]
+	return !isNonLiveState(detailed)
 }
 
 func extractInningState(liveData *liveFeedResponse) (int, string, int) {

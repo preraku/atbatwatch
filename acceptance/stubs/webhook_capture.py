@@ -73,6 +73,7 @@ async def capture_apns(device_token: str, request: Request):
     - 'gone*': 410 Unregistered
     - 'wrongtopic*': 400 DeviceTokenNotForTopic
     - 'expired*': 403 ExpiredProviderToken on attempt 1, 200 on attempt 2+
+    - 'flaky*': 503 ServiceUnavailable on attempt 1, 200 on attempt 2+
     """
     try:
         body = await request.json()
@@ -91,6 +92,9 @@ async def capture_apns(device_token: str, request: Request):
     elif device_token.startswith("expired") and attempt == 1:
         status = 403
         resp_body = '{"reason":"ExpiredProviderToken"}'
+    elif device_token.startswith("flaky") and attempt == 1:
+        status = 503
+        resp_body = '{"reason":"ServiceUnavailable"}'
     else:
         status = 200
 

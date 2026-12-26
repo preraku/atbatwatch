@@ -33,9 +33,43 @@ jobs:
           uv run --no-project ruff check acceptance/
           uv run --no-project ruff format --check acceptance/
 
+  acceptance:
+    name: Acceptance tests
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: astral-sh/setup-uv@v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Cross-compile Go binary for acceptance stack
+        run: |
+          mkdir -p .build
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o .build/atbatwatch ./cmd/atbatwatch
+
+      - name: Run acceptance suite
+        run: |
+          uv sync --group dev --no-install-project
+          APP_BUILD_CONTEXT=.build APP_DOCKERFILE=docker/app.prebuilt.Dockerfile \
+            docker compose -f docker-compose.acceptance.yml up -d --build --wait
+          uv run --no-project pytest acceptance/ -v
+
+      - name: Tear down acceptance stack
+        if: always()
+        run: docker compose -f docker-compose.acceptance.yml down -v
+
   ci-and-deploy:
     name: Build & Deploy
     runs-on: ubuntu-latest
+    needs: [lint-acceptance, acceptance]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || (needs.lint-acceptance.result == 'success' && needs.acceptance.result == 'success')) }}
     permissions:
       contents: read
       packages: write
@@ -115,7 +149,7 @@ jobs:
               if echo "$CHANGED" | grep -qE '^docker/migrate\.Dockerfile$'; then
                 MIGRATE_IMAGE_CHANGED="true"
               fi
-              if echo "$CHANGED" | grep -qE '^(docker-compose\.prod\.yml$|Caddyfile$|prometheus\.yml$|grafana/)'; then
+              if echo "$CHANGED" | grep -qE '^(docker-compose\.prod\.yml$|Caddyfile$|prometheus\.yml$|prometheus-alerts\.yml$|grafana/)'; then
                 INFRA_CHANGED="true"
               fi
             fi
@@ -193,6 +227,7 @@ jobs:
           MIGRATE_IMAGE_CHANGED: ${{ steps.changes.outputs.migrate_image_changed }}
           INFRA_CHANGED: ${{ steps.changes.outputs.infra_changed }}
         run: |
+          trap 'rm -f /tmp/deploy_key /tmp/app.env' EXIT
           echo "$DEPLOY_KEY" > /tmp/deploy_key
           chmod 600 /tmp/deploy_key
 
@@ -260,7 +295,7 @@ jobs:
             if echo "$CHANGED" | grep -qE '^docker/migrate\.Dockerfile$'; then
               MIGRATE_IMAGE_CHANGED="true"
             fi
-            if echo "$CHANGED" | grep -qE '^(docker-compose\.prod\.yml$|Caddyfile$|prometheus\.yml$|grafana/)'; then
+            if echo "$CHANGED" | grep -qE '^(docker-compose\.prod\.yml$|Caddyfile$|prometheus\.yml$|prometheus-alerts\.yml$|grafana/)'; then
               INFRA_CHANGED="true"
             fi
           fi

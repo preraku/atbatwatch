@@ -250,3 +250,55 @@ async def test_notification_log_prunes_old_rows(db, run_worker):
 
     remaining = await db.fetch("SELECT event_id FROM notification_log")
     assert [r["event_id"] for r in remaining] == [recent_event]
+
+
+async def test_dead_discord_webhook_is_cleared_from_user_record(
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker
+):
+    """When Discord returns 404 for a deleted webhook, delivery clears
+    notification_target_id/type so future at-bats stop hitting Discord."""
+    webhook_id = f"dead-{uuid.uuid4()}"
+    await _create_follower_with_webhook_id(http, webhook_id)
+    _configure_stub(mlb_stub)
+
+    run_worker("poller", "poll-once")
+    run_worker("fanout", "fanout-once")
+    run_worker("delivery", "delivery-once")
+
+    row = await db.fetchrow(
+        "SELECT notification_target_type, notification_target_id FROM users LIMIT 1"
+    )
+    assert row["notification_target_type"] is None
+    assert row["notification_target_id"] is None
+
+    # A second event after clearing does not attempt the dead webhook again.
+    await redis_client.delete(f"game:{_GAME_PK}:offense")
+    run_worker("poller", "poll-once")
+    run_worker("fanout", "fanout-once")
+    run_worker("delivery", "delivery-once")
+    assert len(webhook_capture.get_captured(webhook_id=webhook_id)) == 1
+
+
+async def test_stale_event_is_dropped_without_sending_alert(
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker
+):
+    """Events older than DELIVERY_MAX_AGE_SECONDS (e.g. after an outage) are
+    dropped and ACKed instead of spamming users with stale alerts."""
+    from datetime import UTC, datetime, timedelta
+
+    webhook_id = str(uuid.uuid4())
+    await _create_follower_with_webhook_id(http, webhook_id)
+    _configure_stub(mlb_stub)
+
+    two_hours_ago = (datetime.now(UTC) - timedelta(hours=2)).strftime(
+        "%Y-%m-%dT%H:%M:%S.000000+00:00"
+    )
+    run_worker("poller", "poll-once", env={"ATBATWATCH_FIXED_NOW": two_hours_ago})
+    run_worker("fanout", "fanout-once")
+    run_worker("delivery", "delivery-once")
+
+    assert webhook_capture.get_captured(webhook_id=webhook_id) == []
+    pending = await redis_client.xpending("events:deliveries", "delivery-group")
+    assert pending["pending"] == 0
+    log_count = await db.fetchval("SELECT COUNT(*) FROM notification_log")
+    assert log_count == 0

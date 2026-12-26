@@ -1,0 +1,52 @@
+groups:
+  - name: atbatwatch
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service {{ $labels.job }} ({{ $labels.instance }}) is down"
+          description: "Prometheus target {{ $labels.instance }} has been unreachable for more than 2 minutes."
+
+      - alert: HighAPI5xxRate
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High API 5xx error rate"
+          description: "More than 5% of API requests have returned 5xx over the last 5 minutes."
+
+      - alert: HighDeliveryErrorRate
+        expr: sum(rate(delivery_errors_total{type!="stale"}[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated notification delivery error rate"
+          description: "Delivery workers are encountering elevated errors over the last 5 minutes."
+
+      - alert: DeadLetterQueueGrowing
+        expr: increase(redis_stream_length{stream=~".*:dlq"}[10m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Dead-letter queue {{ $labels.stream }} is growing"
+          description: "New messages were added to {{ $labels.stream }} in the last 10 minutes."
+
+      - alert: MLBAPIPollingSpike
+        expr: sum(rate(mlb_api_requests_total[5m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MLB API request rate is unexpectedly high"
+          description: "Poller is making more than 5 req/s to MLB Stats API (possible loop or rate issue)."

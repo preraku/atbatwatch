@@ -38,6 +38,7 @@ const (
 	xaddBatchSize              = 100
 	processTimeout             = 60 * time.Second
 	finalizeTimeout            = 5 * time.Second
+	streamMetricsInterval      = 30 * time.Second
 )
 
 var (
@@ -57,6 +58,34 @@ var (
 		Buckets: prometheus.DefBuckets,
 	})
 )
+
+func startStreamGaugeTicker(ctx context.Context, rdb *goredis.Client) {
+	update := func() {
+		gCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		for _, stream := range []string{transitionsStream, transitionsDLQ} {
+			if n, err := rdb.XLen(gCtx, stream).Result(); err == nil {
+				metrics.RedisStreamLength.WithLabelValues(stream).Set(float64(n))
+			}
+		}
+		if summary, err := rdb.XPending(gCtx, transitionsStream, fanoutGroup).Result(); err == nil && summary != nil {
+			metrics.RedisStreamPending.WithLabelValues(transitionsStream, fanoutGroup).Set(float64(summary.Count))
+		}
+	}
+	update()
+	go func() {
+		ticker := time.NewTicker(streamMetricsInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				update()
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
 
 func Main(args []string) {
 	if len(args) == 0 {
@@ -411,6 +440,7 @@ func fanoutOnce() error {
 	maxAttempts := envInt("MAX_DELIVERY_ATTEMPTS", defaultMaxDeliveryAttempts)
 
 	ensureGroup(ctx, rdb)
+	startStreamGaugeTicker(ctx, rdb)
 	reclaimPEL(ctx, pool, rdb, consumer, minIdle, maxAttempts)
 
 	results, err := rdb.XReadGroup(ctx, &goredis.XReadGroupArgs{
@@ -450,6 +480,7 @@ func runFanout() error {
 	concurrency := envInt("FANOUT_CONCURRENCY", defaultFanoutConcurrency)
 
 	ensureGroup(ctx, rdb)
+	startStreamGaugeTicker(ctx, rdb)
 	reclaimPEL(ctx, pool, rdb, consumer, minIdle, maxAttempts)
 
 	ticker := time.NewTicker(reclaimInterval)

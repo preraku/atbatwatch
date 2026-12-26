@@ -25,6 +25,7 @@ func TestValidateWebhookURL(t *testing.T) {
 		{name: "discord uppercase host", raw: "https://DISCORD.COM/api/webhooks/123456/token"},
 		{name: "http discord rejected", raw: "http://discord.com/api/webhooks/123456/token", wantErr: true},
 		{name: "non-webhook path rejected", raw: "https://discord.com/api/v10/users/@me", wantErr: true},
+		{name: "path traversal rejected", raw: "https://discord.com/api/webhooks/../v10/users/@me", wantErr: true},
 		{name: "prometheus ssrf rejected", raw: "http://prometheus:9090/-/quit", wantErr: true},
 		{name: "metadata ssrf rejected", raw: "http://169.254.169.254/latest/meta-data/", wantErr: true},
 		{name: "localhost ssrf rejected", raw: "http://localhost:8000/docs", wantErr: true},
@@ -67,10 +68,12 @@ func useMockMLBHandler(t *testing.T, handler http.HandlerFunc) {
 		return rec.Result(), nil
 	})
 	searchCache.reset()
+	personDetailCache.reset()
 	t.Cleanup(func() {
 		mlbBase = origBase
 		mlbSearchClient.Transport = origTransport
 		searchCache.reset()
+		personDetailCache.reset()
 	})
 }
 
@@ -304,6 +307,9 @@ func TestCORSMiddlewareVaryOrigin(t *testing.T) {
 
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
 		t.Fatalf("unexpected ACAO header: %q", got)
+	}
+	if got := rec.Header().Get("Access-Control-Max-Age"); got != "86400" {
+		t.Fatalf("expected Access-Control-Max-Age: 86400, got %q", got)
 	}
 	if got := rec.Header().Get("Vary"); got != "Origin" {
 		t.Fatalf("expected Vary: Origin, got %q", got)

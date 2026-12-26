@@ -400,3 +400,130 @@ def test_schedule_cache_avoids_redundant_schedule_calls_during_live_game(
     assert stats["schedule"] == 1, (
         f"Expected 1 cached schedule call across >=4 diff_patch polls, got {stats['schedule']}"
     )
+
+
+async def test_delayed_start_keeps_polling_and_catches_game_start(
+    stack, mlb_stub, redis_client, start_worker
+):
+    """A non-terminal game whose scheduled gameDate has passed (e.g. Delayed Start)
+    keeps the poller at normal interval instead of sleeping up to 2 hours."""
+    from datetime import UTC, datetime, timedelta
+
+    past_start = (datetime.now(UTC) - timedelta(minutes=10)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    schedule_json = json.dumps(
+        {
+            "totalItems": 1,
+            "totalGames": 1,
+            "totalGamesInProgress": 0,
+            "dates": [
+                {
+                    "date": datetime.now(UTC).strftime("%Y-%m-%d"),
+                    "totalGames": 1,
+                    "games": [
+                        {
+                            "gamePk": _GAME_PK,
+                            "gameDate": past_start,
+                            "status": {
+                                "abstractGameState": "Preview",
+                                "detailedState": "Delayed Start",
+                            },
+                            "teams": {
+                                "home": {
+                                    "team": {"id": 143, "name": "Philadelphia Phillies"}
+                                },
+                                "away": {"team": {"id": 144, "name": "Atlanta Braves"}},
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+    mlb_stub.configure(
+        schedule_json=schedule_json,
+        game_pk=_GAME_PK,
+        live_feed_path=_LIVE_FEED_PATH,
+    )
+
+    with start_worker("run-poller", env={"POLL_INTERVAL_MS": "50"}):
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if _stub_stats()["schedule"] >= 5:
+                break
+            time.sleep(0.03)
+
+    calls = _stub_stats()["schedule"]
+    assert calls >= 5, (
+        f"Expected poller to keep polling a Delayed Start game (>=5 calls), got {calls}"
+    )
+
+
+async def test_baserunner_offense_ops_do_not_refetch_full_live_feed(
+    stack, mlb_stub, redis_client, start_worker
+):
+    """Adding/removing a baserunner under /liveData/linescore/offense/first must
+    not trigger a full live_feed refetch or emit spurious transitions."""
+    feed_t1 = _live_feed_json("20260420_010001", 669016, "Brandon Marsh")
+    patch_runner = json.dumps(
+        [
+            {
+                "diff": [
+                    {
+                        "op": "replace",
+                        "path": "/metaData/timeStamp",
+                        "value": "20260420_010010",
+                    },
+                    {
+                        "op": "add",
+                        "path": "/liveData/linescore/offense/first",
+                        "value": {"id": 547180, "fullName": "Bryce Harper"},
+                    },
+                ]
+            }
+        ]
+    )
+    patch_runner_removed = json.dumps(
+        [
+            {
+                "diff": [
+                    {
+                        "op": "replace",
+                        "path": "/metaData/timeStamp",
+                        "value": "20260420_010020",
+                    },
+                    {
+                        "op": "remove",
+                        "path": "/liveData/linescore/offense/first",
+                    },
+                ]
+            }
+        ]
+    )
+
+    mlb_stub.configure(
+        schedule_path=_SCHEDULE_PATH,
+        game_pk=_GAME_PK,
+        live_feed_json_sequence=[feed_t1],
+        diff_patch_json_sequence=[patch_runner, patch_runner_removed],
+    )
+
+    with start_worker(
+        "run-poller", env={"POLL_INTERVAL_MS": "50", "SCHEDULE_CACHE_MS": "5000"}
+    ):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if _stub_stats()["diff_patch"] >= 3:
+                break
+            time.sleep(0.03)
+
+    stats = _stub_stats()
+    assert stats["live_feed"] == 1, (
+        f"Expected only 1 initial live_feed fetch across baserunner ops, got {stats['live_feed']}"
+    )
+    messages = await redis_client.xrange("events:transitions", "-", "+")
+    assert len(messages) == 2, (
+        f"Expected only the 2 initial transitions (batter + on_deck), got {len(messages)}"
+    )
