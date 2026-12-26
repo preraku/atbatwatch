@@ -32,8 +32,15 @@ async def capture(webhook_id: str, request: Request):
         body = (await request.body()).decode("utf-8", errors="replace")
     attempt = _attempts.get(webhook_id, 0) + 1
     _attempts[webhook_id] = attempt
+    extra_headers: dict[str, str] = {}
     if webhook_id.startswith("flaky-"):
         status = 500 if attempt == 1 else 200
+    elif webhook_id.startswith("ratelimit-"):
+        if attempt == 1:
+            status = 429
+            extra_headers["Retry-After"] = "0.1"
+        else:
+            status = 200
     elif webhook_id.startswith("dead-"):
         status = 404
     elif webhook_id.startswith("slow-"):
@@ -55,32 +62,51 @@ async def capture(webhook_id: str, request: Request):
             status_code=status,
             content=f'{{"error":"stub status {status}"}}',
             media_type="application/json",
+            headers=extra_headers,
         )
     return {"status": "ok"}
 
 
 @app.post("/3/device/{device_token}")
 async def capture_apns(device_token: str, request: Request):
-    """Fake APNs endpoint. Tokens starting with 'gone' get a 410 Unregistered
-    response so tests can exercise token cleanup."""
+    """Fake APNs endpoint with fault prefixes:
+    - 'gone*': 410 Unregistered
+    - 'wrongtopic*': 400 DeviceTokenNotForTopic
+    - 'expired*': 403 ExpiredProviderToken on attempt 1, 200 on attempt 2+
+    """
     try:
         body = await request.json()
     except Exception:
         body = (await request.body()).decode("utf-8", errors="replace")
-    unregistered = device_token.startswith("gone")
+    attempt = _attempts.get(f"apns:{device_token}", 0) + 1
+    _attempts[f"apns:{device_token}"] = attempt
+
+    resp_body = ""
+    if device_token.startswith("gone"):
+        status = 410
+        resp_body = '{"reason":"Unregistered"}'
+    elif device_token.startswith("wrongtopic"):
+        status = 400
+        resp_body = '{"reason":"DeviceTokenNotForTopic"}'
+    elif device_token.startswith("expired") and attempt == 1:
+        status = 403
+        resp_body = '{"reason":"ExpiredProviderToken"}'
+    else:
+        status = 200
+
     _captured.append(
         {
             "device_token": device_token,
             "body": body,
             "headers": dict(request.headers),
-            "status": 410 if unregistered else 200,
+            "status": status,
             "timestamp": time.time(),
         }
     )
-    if unregistered:
+    if status != 200:
         return Response(
-            status_code=410,
-            content='{"reason":"Unregistered"}',
+            status_code=status,
+            content=resp_body,
             media_type="application/json",
         )
     return {"status": "ok"}

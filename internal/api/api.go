@@ -39,6 +39,11 @@ const (
 	defaultArgon2Thread = 4
 	argon2KeyLen        = 32
 	argon2SaltLen       = 16
+	defaultDBMaxConns   = 20
+	maxMLBBodyBytes     = 10 << 20
+	maxSearchActiveIDs  = 200
+	maxSearchBatchSize  = 50
+	maxSearchResults    = 50
 )
 
 var (
@@ -209,7 +214,20 @@ func runAPI() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	dbPool, err = pgxpool.New(ctx, pgxDSN(mustEnv("DATABASE_URL")))
+	dbCfg, err := pgxpool.ParseConfig(pgxDSN(mustEnv("DATABASE_URL")))
+	if err != nil {
+		return fmt.Errorf("postgres config: %w", err)
+	}
+	if raw := strings.TrimSpace(os.Getenv("DB_MAX_CONNS")); raw != "" {
+		if n, parseErr := strconv.Atoi(raw); parseErr == nil && n > 0 {
+			dbCfg.MaxConns = int32(n)
+		} else {
+			dbCfg.MaxConns = defaultDBMaxConns
+		}
+	} else {
+		dbCfg.MaxConns = defaultDBMaxConns
+	}
+	dbPool, err = pgxpool.NewWithConfig(ctx, dbCfg)
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
@@ -284,11 +302,13 @@ func runAPI() error {
 
 func corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(corsOrigins) > 0 {
+			w.Header().Add("Vary", "Origin")
+		}
 		origin := r.Header.Get("Origin")
 		for _, allowed := range corsOrigins {
 			if origin == allowed {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Add("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, PATCH, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
@@ -384,12 +404,20 @@ func envBoundedUint32(key string, def, minVal, maxVal uint32) uint32 {
 }
 
 func hashPassword(password string) (string, error) {
+	return hashPasswordCtx(context.Background(), password)
+}
+
+func hashPasswordCtx(ctx context.Context, password string) (string, error) {
 	salt := make([]byte, argon2SaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	argon2Sem <- struct{}{}
-	defer func() { <-argon2Sem }()
+	select {
+	case argon2Sem <- struct{}{}:
+		defer func() { <-argon2Sem }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 	hash := argon2.IDKey([]byte(password), salt, argon2Iters, argon2Memory, argon2Threads, argon2KeyLen)
 	enc := base64.RawStdEncoding
 	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
@@ -400,6 +428,10 @@ func hashPassword(password string) (string, error) {
 }
 
 func verifyPassword(password, encoded string) bool {
+	return verifyPasswordCtx(context.Background(), password, encoded)
+}
+
+func verifyPasswordCtx(ctx context.Context, password, encoded string) bool {
 	parts := strings.Split(encoded, "$")
 	// $argon2id$v=19$m=...,t=...,p=...$<salt>$<hash>
 	if len(parts) != 6 || parts[1] != "argon2id" {
@@ -420,8 +452,12 @@ func verifyPassword(password, encoded string) bool {
 		return false
 	}
 	keyLen := uint32(len(expectedHash))
-	argon2Sem <- struct{}{}
-	defer func() { <-argon2Sem }()
+	select {
+	case argon2Sem <- struct{}{}:
+		defer func() { <-argon2Sem }()
+	case <-ctx.Done():
+		return false
+	}
 	hash := argon2.IDKey([]byte(password), salt, t, m, uint8(p), keyLen)
 	return subtle.ConstantTimeCompare(hash, expectedHash) == 1
 }
@@ -509,11 +545,23 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "email and password are required")
 		return
 	}
+	if len(req.Email) > 255 {
+		writeError(w, http.StatusUnprocessableEntity, "email must be at most 255 characters")
+		return
+	}
+	if len(req.Password) > 1024 {
+		writeError(w, http.StatusUnprocessableEntity, "password must be at most 1024 characters")
+		return
+	}
 	if req.DiscordWebhook != nil {
 		trimmed := strings.TrimSpace(*req.DiscordWebhook)
 		if trimmed == "" {
 			req.DiscordWebhook = nil
 		} else {
+			if len(trimmed) > 1024 {
+				writeError(w, http.StatusUnprocessableEntity, "discord_webhook must be at most 1024 characters")
+				return
+			}
 			if err := validateWebhookURL(trimmed, webhookAllowedHosts); err != nil {
 				writeError(w, http.StatusUnprocessableEntity, "Invalid discord_webhook URL")
 				return
@@ -524,8 +572,11 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	hash, err := hashPassword(req.Password)
+	hash, err := hashPasswordCtx(ctx, req.Password)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		log.Printf("hash password: %v", err)
 		writeError(w, http.StatusInternalServerError, "Internal error")
 		return
@@ -574,6 +625,10 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Email = strings.ToLower(strings.TrimSpace(req.Email))
+	if len(req.Email) > 255 || len(req.Password) > 1024 {
+		writeError(w, http.StatusUnauthorized, "Invalid credentials")
+		return
+	}
 
 	ctx := r.Context()
 
@@ -584,7 +639,10 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	).Scan(&userID, &hash)
 	if err == pgx.ErrNoRows {
 		if dummyPasswordHash != "" {
-			verifyPassword(req.Password, dummyPasswordHash)
+			verifyPasswordCtx(ctx, req.Password, dummyPasswordHash)
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
@@ -594,7 +652,10 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Database error")
 		return
 	}
-	if !verifyPassword(req.Password, hash) {
+	if !verifyPasswordCtx(ctx, req.Password, hash) {
+		if ctx.Err() != nil {
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
@@ -678,17 +739,40 @@ func handleAddFollow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "valid player_id and full_name (1-255 chars) are required")
 		return
 	}
+	if req.Team != nil {
+		trimmed := strings.TrimSpace(*req.Team)
+		if trimmed == "" {
+			req.Team = nil
+		} else if len(trimmed) > 100 {
+			writeError(w, http.StatusUnprocessableEntity, "team must be at most 100 characters")
+			return
+		} else {
+			req.Team = &trimmed
+		}
+	}
+	if req.Position != nil {
+		trimmed := strings.TrimSpace(*req.Position)
+		if trimmed == "" {
+			req.Position = nil
+		} else if len(trimmed) > 20 {
+			writeError(w, http.StatusUnprocessableEntity, "position must be at most 20 characters")
+			return
+		} else {
+			req.Position = &trimmed
+		}
+	}
 
 	userID := currentUserID(r)
 	ctx := r.Context()
 
-	// Upsert player
+	// Upsert player: preserve existing full_name to prevent spoofing, while allowing
+	// team/position to update when a player is traded or changes position.
 	_, err := dbPool.Exec(ctx,
 		`INSERT INTO players (player_id, full_name, team, position)
 		 VALUES ($1, $2, $3, $4)
 		 ON CONFLICT (player_id) DO UPDATE
-		   SET team = COALESCE(players.team, EXCLUDED.team),
-		       position = COALESCE(players.position, EXCLUDED.position)`,
+		   SET team = COALESCE(EXCLUDED.team, players.team),
+		       position = COALESCE(EXCLUDED.position, players.position)`,
 		req.PlayerID, req.FullName, req.Team, req.Position,
 	)
 	if err != nil {
@@ -822,12 +906,49 @@ func handleUpdateDeviceToken(w http.ResponseWriter, r *http.Request) {
 		token, platform = &req.DeviceToken, &req.Platform
 	}
 
-	_, err := dbPool.Exec(ctx,
-		`UPDATE users SET device_token=$2, device_platform=$3 WHERE user_id=$1`,
-		userID, token, platform,
-	)
+	if token == nil {
+		_, err := dbPool.Exec(ctx,
+			`UPDATE users SET device_token=NULL, device_platform=NULL WHERE user_id=$1`,
+			userID,
+		)
+		if err != nil {
+			log.Printf("clear device token: %v", err)
+			writeError(w, http.StatusInternalServerError, "Database error")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	// Transfer the device token atomically so a phone switching accounts never
+	// continues receiving alerts for the previous user.
+	tx, err := dbPool.Begin(ctx)
 	if err != nil {
+		log.Printf("update device token begin tx: %v", err)
+		writeError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx,
+		`UPDATE users SET device_token=NULL, device_platform=NULL
+		 WHERE device_token=$1 AND user_id<>$2`,
+		*token, userID,
+	); err != nil {
+		log.Printf("clear previous device token owner: %v", err)
+		writeError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE users SET device_token=$2, device_platform=$3 WHERE user_id=$1`,
+		userID, *token, *platform,
+	); err != nil {
 		log.Printf("update device token: %v", err)
+		writeError(w, http.StatusInternalServerError, "Database error")
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		log.Printf("update device token commit: %v", err)
 		writeError(w, http.StatusInternalServerError, "Database error")
 		return
 	}
@@ -989,7 +1110,7 @@ func handlePlayerSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var searchData peopleSearchResponse
-	if err := json.NewDecoder(searchResp.Body).Decode(&searchData); err != nil {
+	if err := json.NewDecoder(io.LimitReader(searchResp.Body, maxMLBBodyBytes)).Decode(&searchData); err != nil {
 		log.Printf("player search decode: %v", err)
 		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
 		return
@@ -1015,7 +1136,7 @@ func handlePlayerSearch(w http.ResponseWriter, r *http.Request) {
 		seen[p.ID] = struct{}{}
 		active = append(active, activePlayer{id: p.ID, fullName: p.FullName})
 		idStrings = append(idStrings, strconv.FormatInt(p.ID, 10))
-		if len(active) == 50 {
+		if len(active) == maxSearchActiveIDs {
 			break
 		}
 	}
@@ -1027,77 +1148,89 @@ func handlePlayerSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fetch details in a single batch request
-	batchURL := mlbBase + "/api/v1/people"
-	batchReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, batchURL, nil)
-	if err != nil {
-		log.Printf("player batch request: %v", err)
-		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
-		return
-	}
-	bp := batchReq.URL.Query()
-	bp.Set("personIds", strings.Join(idStrings, ","))
-	bp.Set("hydrate", "currentTeam")
-	batchReq.URL.RawQuery = bp.Encode()
-
-	batchResp, err := mlbSearchClient.Do(batchReq)
-	if err != nil {
-		log.Printf("player batch fetch: %v", err)
-		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
-		return
-	}
-	defer batchResp.Body.Close()
-
-	if batchResp.StatusCode < 200 || batchResp.StatusCode >= 300 {
-		io.Copy(io.Discard, io.LimitReader(batchResp.Body, 4096))
-		log.Printf("player batch upstream status: %d", batchResp.StatusCode)
-		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
-		return
-	}
-
-	var batchData peopleBatchResponse
-	if err := json.NewDecoder(batchResp.Body).Decode(&batchData); err != nil {
-		log.Printf("player batch decode: %v", err)
-		writeError(w, http.StatusBadGateway, "MLB player search unavailable")
-		return
-	}
-
 	type personInfo struct {
 		minorLeague bool
 		team        *string
 		position    *string
 	}
-	detailByID := make(map[int64]personInfo, len(batchData.People))
-	for _, d := range batchData.People {
-		info := personInfo{}
-		if d.CurrentTeam != nil {
-			if d.CurrentTeam.ParentOrgID != nil {
-				info.minorLeague = true
-			}
-			if d.CurrentTeam.Name != "" {
-				name := d.CurrentTeam.Name
-				info.team = &name
-			}
-		}
-		if d.PrimaryPosition != nil && d.PrimaryPosition.Abbreviation != "" {
-			abbr := d.PrimaryPosition.Abbreviation
-			info.position = &abbr
-		}
-		detailByID[d.ID] = info
-	}
+	players := make([]searchPlayerResult, 0, min(len(active), maxSearchResults))
 
-	players := make([]searchPlayerResult, 0, len(active))
-	for _, p := range active {
-		info, ok := detailByID[p.id]
-		if !ok || info.minorLeague {
-			continue
+	// Fetch details in batches of 50 so minor leaguers appearing early in a
+	// common-name search don't crowd out MLB players beyond index 50.
+	for start := 0; start < len(active) && len(players) < maxSearchResults; start += maxSearchBatchSize {
+		end := min(start+maxSearchBatchSize, len(active))
+		batchActive := active[start:end]
+		batchIDs := idStrings[start:end]
+
+		batchURL := mlbBase + "/api/v1/people"
+		batchReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, batchURL, nil)
+		if err != nil {
+			log.Printf("player batch request: %v", err)
+			writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+			return
 		}
-		players = append(players, searchPlayerResult{
-			PlayerID: p.id,
-			FullName: p.fullName,
-			Team:     info.team,
-			Position: info.position,
-		})
+		bp := batchReq.URL.Query()
+		bp.Set("personIds", strings.Join(batchIDs, ","))
+		bp.Set("hydrate", "currentTeam")
+		batchReq.URL.RawQuery = bp.Encode()
+
+		batchResp, err := mlbSearchClient.Do(batchReq)
+		if err != nil {
+			log.Printf("player batch fetch: %v", err)
+			writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+			return
+		}
+		if batchResp.StatusCode < 200 || batchResp.StatusCode >= 300 {
+			io.Copy(io.Discard, io.LimitReader(batchResp.Body, 4096))
+			batchResp.Body.Close()
+			log.Printf("player batch upstream status: %d", batchResp.StatusCode)
+			writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+			return
+		}
+
+		var batchData peopleBatchResponse
+		decErr := json.NewDecoder(io.LimitReader(batchResp.Body, maxMLBBodyBytes)).Decode(&batchData)
+		batchResp.Body.Close()
+		if decErr != nil {
+			log.Printf("player batch decode: %v", decErr)
+			writeError(w, http.StatusBadGateway, "MLB player search unavailable")
+			return
+		}
+
+		detailByID := make(map[int64]personInfo, len(batchData.People))
+		for _, d := range batchData.People {
+			info := personInfo{}
+			if d.CurrentTeam != nil {
+				if d.CurrentTeam.ParentOrgID != nil {
+					info.minorLeague = true
+				}
+				if d.CurrentTeam.Name != "" {
+					name := d.CurrentTeam.Name
+					info.team = &name
+				}
+			}
+			if d.PrimaryPosition != nil && d.PrimaryPosition.Abbreviation != "" {
+				abbr := d.PrimaryPosition.Abbreviation
+				info.position = &abbr
+			}
+			detailByID[d.ID] = info
+		}
+
+		for _, p := range batchActive {
+			info, ok := detailByID[p.id]
+			if !ok || info.minorLeague {
+				continue
+			}
+			players = append(players, searchPlayerResult{
+				PlayerID: p.id,
+				FullName: p.fullName,
+				Team:     info.team,
+				Position: info.position,
+			})
+			if len(players) == maxSearchResults {
+				break
+			}
+		}
 	}
 
 	searchCache.set(cacheKey, players)

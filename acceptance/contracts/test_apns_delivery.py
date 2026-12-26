@@ -154,3 +154,57 @@ async def test_unregistered_token_is_cleared_and_not_retried(
     # Message was ACKed despite the failure — a second run sends nothing.
     run_worker("delivery", "delivery-once")
     assert len(webhook_capture.get_captured(device_token=token)) == 1
+
+
+async def test_expired_provider_token_retries_immediately_within_single_delivery(
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker
+):
+    """When APNs responds 403 ExpiredProviderToken, delivery invalidates the
+    cached JWT and retries once immediately in the same delivery pass."""
+    token = "expired-" + uuid.uuid4().hex
+    email, auth = await _signup(http)
+    await _register_and_follow(http, auth, token)
+    _configure_stub(mlb_stub)
+
+    _run_pipeline(run_worker)
+
+    captured = webhook_capture.get_captured(device_token=token)
+    assert len(captured) == 2
+    assert captured[0]["status"] == 403
+    assert captured[1]["status"] == 200
+
+    row = await db.fetchrow(
+        """SELECT count(*) AS n FROM notification_log nl
+           JOIN users u ON u.user_id = nl.user_id
+           WHERE u.email = $1 AND nl.status = 'sent'""",
+        email,
+    )
+    assert row["n"] == 1
+
+    pending = await redis_client.xpending("events:deliveries", "delivery-group")
+    assert pending["pending"] == 0
+
+
+async def test_device_token_not_for_topic_is_cleared_and_not_retried(
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker
+):
+    """When APNs returns 400 DeviceTokenNotForTopic, the token is cleared from
+    Postgres and the delivery is ACKed instead of retrying forever."""
+    token = "wrongtopic-" + uuid.uuid4().hex
+    email, auth = await _signup(http)
+    await _register_and_follow(http, auth, token)
+    _configure_stub(mlb_stub)
+
+    _run_pipeline(run_worker)
+
+    row = await db.fetchrow(
+        "SELECT device_token, device_platform FROM users WHERE email = $1", email
+    )
+    assert row["device_token"] is None
+    assert row["device_platform"] is None
+
+    pending = await redis_client.xpending("events:deliveries", "delivery-group")
+    assert pending["pending"] == 0
+
+    run_worker("delivery", "delivery-once")
+    assert len(webhook_capture.get_captured(device_token=token)) == 1

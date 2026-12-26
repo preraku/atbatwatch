@@ -27,9 +27,17 @@ import (
 const defaultBaseURL = "https://api.sandbox.push.apple.com"
 
 // ErrUnregistered is returned when APNs reports the device token is no longer
-// valid for the topic (app uninstalled, token rotated). The caller should
-// drop the stored token.
+// valid for the topic (app uninstalled, token rotated, or wrong environment).
+// The caller should drop the stored token.
 var ErrUnregistered = errors.New("device token unregistered")
+
+// ErrExpiredProviderToken is returned when APNs reports 403 ExpiredProviderToken.
+// The cached JWT has already been invalidated so an immediate retry will mint a fresh one.
+var ErrExpiredProviderToken = errors.New("APNs provider token expired")
+
+// ErrPermanent is returned for non-retryable APNs 4xx rejections that are not
+// specific to token registration.
+var ErrPermanent = errors.New("permanent APNs error")
 
 type Client struct {
 	baseURL string
@@ -210,9 +218,18 @@ func (c *Client) Send(ctx context.Context, deviceToken, text, deepLinkURL string
 
 	if resp.StatusCode == http.StatusForbidden && apnsErr.Reason == "ExpiredProviderToken" {
 		c.invalidateBearer(bearerTok)
+		return fmt.Errorf("apns 403 (ExpiredProviderToken): %w", ErrExpiredProviderToken)
 	}
-	if resp.StatusCode == http.StatusGone || apnsErr.Reason == "BadDeviceToken" || apnsErr.Reason == "Unregistered" {
+	if resp.StatusCode == http.StatusGone ||
+		apnsErr.Reason == "BadDeviceToken" ||
+		apnsErr.Reason == "Unregistered" ||
+		apnsErr.Reason == "DeviceTokenNotForTopic" {
 		return fmt.Errorf("apns %d (%s): %w", resp.StatusCode, apnsErr.Reason, ErrUnregistered)
+	}
+	switch apnsErr.Reason {
+	case "PayloadTooLarge", "BadTopic", "TopicDisallowed", "MissingTopic",
+		"BadMessageId", "MissingDeviceToken", "BadPath":
+		return fmt.Errorf("apns %d (%s): %w", resp.StatusCode, apnsErr.Reason, ErrPermanent)
 	}
 	return fmt.Errorf("apns returned %d: %s", resp.StatusCode, apnsErr.Reason)
 }

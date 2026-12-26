@@ -53,9 +53,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Go vet, build, and shellcheck
+      - name: Go test, vet, build, and shellcheck
         run: |
           shellcheck deploy/*.sh
+          go test -race ./...
           mkdir -p .build/usr/local/bin
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o .build/usr/local/bin/atbatwatch ./cmd/atbatwatch
@@ -178,6 +179,13 @@ jobs:
           CORS_ORIGIN: ${{ secrets.CORS_ORIGIN }}
           GRAFANA_DOMAIN: ${{ secrets.GRAFANA_DOMAIN }}
           GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+          APNS_KEY_BASE64: ${{ secrets.APNS_KEY_BASE64 }}
+          APNS_KEY_ID: ${{ secrets.APNS_KEY_ID }}
+          APNS_TEAM_ID: ${{ secrets.APNS_TEAM_ID }}
+          APNS_TOPIC: ${{ secrets.APNS_TOPIC }}
+          APNS_BASE_URL: ${{ secrets.APNS_BASE_URL }}
+          STORAGE_BOX_HOST: ${{ secrets.STORAGE_BOX_HOST }}
+          STORAGE_BOX_USER: ${{ secrets.STORAGE_BOX_USER }}
           GHCR_ACTOR: ${{ github.actor }}
           GHCR_TOKEN: ${{ github.token }}
           APP_CHANGED: ${{ steps.changes.outputs.app_changed }}
@@ -200,6 +208,13 @@ jobs:
             echo "CORS_ORIGIN=${CORS_ORIGIN}"
             [[ -n "$GRAFANA_DOMAIN" ]] && echo "GRAFANA_DOMAIN=${GRAFANA_DOMAIN}" || true
             [[ -n "$GRAFANA_ADMIN_PASSWORD" ]] && echo "GRAFANA_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}" || true
+            [[ -n "$APNS_KEY_BASE64" ]] && echo "APNS_KEY_BASE64=${APNS_KEY_BASE64}" || true
+            [[ -n "$APNS_KEY_ID" ]] && echo "APNS_KEY_ID=${APNS_KEY_ID}" || true
+            [[ -n "$APNS_TEAM_ID" ]] && echo "APNS_TEAM_ID=${APNS_TEAM_ID}" || true
+            [[ -n "$APNS_TOPIC" ]] && echo "APNS_TOPIC=${APNS_TOPIC}" || true
+            [[ -n "$APNS_BASE_URL" ]] && echo "APNS_BASE_URL=${APNS_BASE_URL}" || true
+            [[ -n "$STORAGE_BOX_HOST" ]] && echo "STORAGE_BOX_HOST=${STORAGE_BOX_HOST}" || true
+            [[ -n "$STORAGE_BOX_USER" ]] && echo "STORAGE_BOX_USER=${STORAGE_BOX_USER}" || true
           } > /tmp/app.env
 
           {

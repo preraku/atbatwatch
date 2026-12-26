@@ -26,7 +26,7 @@ usermod -aG docker "$DEPLOY_USER" 2>/dev/null || true
 # ── System updates ──────────────────────────────────────────────────────────
 apt-get update -y
 apt-get upgrade -y
-apt-get install -y ca-certificates curl gnupg ufw unattended-upgrades git
+apt-get install -y ca-certificates curl gnupg ufw unattended-upgrades git rsync
 
 # Enable unattended security upgrades (non-interactive)
 dpkg-reconfigure -f noninteractive unattended-upgrades
@@ -73,6 +73,8 @@ if [[ ! -f "$APP_DIR/.env" ]]; then
 fi
 
 # ── Install backup cron (optional — requires STORAGE_BOX vars in .env) ───────
+touch /var/log/atbatwatch-backup.log
+chown "$DEPLOY_USER:$DEPLOY_USER" /var/log/atbatwatch-backup.log
 CRON_LINE="0 3 * * * $DEPLOY_USER bash $APP_DIR/deploy/backup.sh >> /var/log/atbatwatch-backup.log 2>&1"
 if ! grep -qF "atbatwatch-backup" /etc/cron.d/atbatwatch 2>/dev/null; then
     echo "$CRON_LINE" > /etc/cron.d/atbatwatch

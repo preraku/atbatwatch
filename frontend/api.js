@@ -14,7 +14,7 @@ function clearToken() {
   localStorage.removeItem("token");
 }
 
-async function request(method, path, body) {
+async function request(method, path, body, options = {}) {
   const headers = { "Content-Type": "application/json" };
   const t = token();
   if (t) headers["Authorization"] = "Bearer " + t;
@@ -22,10 +22,29 @@ async function request(method, path, body) {
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined,
+    signal: options.signal,
   });
   if (res.status === 204) return null;
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.detail || res.statusText);
+
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+
+  if (res.status === 401 && !path.startsWith("/auth/")) {
+    clearToken();
+    location.replace("login.html");
+    throw new Error((data && data.detail) || "Session expired. Please log in again.");
+  }
+
+  if (!res.ok) {
+    throw new Error((data && data.detail) || res.statusText || `HTTP ${res.status}`);
+  }
   return data;
 }
 

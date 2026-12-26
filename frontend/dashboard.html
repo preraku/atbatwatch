@@ -92,6 +92,8 @@
     // Follows list
     // ---------------------------------------------------------------------------
 
+    let followedIds = new Set();
+
     function playerMeta(team, position) {
       const parts = [position, team].filter(Boolean);
       return parts.length ? parts.join(" · ") : null;
@@ -101,6 +103,7 @@
       const list = document.getElementById("follows-list");
       try {
         const data = await request("GET", "/me/follows");
+        followedIds = new Set(data.follows.map(p => Number(p.player_id)));
         if (data.follows.length === 0) {
           const emptyLi = document.createElement("li");
           emptyLi.className = "empty";
@@ -165,6 +168,13 @@
       if (!confirm(`Unfollow ${name}?`)) return;
       try {
         await request("DELETE", `/me/follows/${playerId}`);
+        followedIds.delete(Number(playerId));
+        for (const btn of document.querySelectorAll("#results .follow-btn")) {
+          if (Number(btn.dataset.id) === Number(playerId)) {
+            btn.disabled = false;
+            btn.textContent = "Follow";
+          }
+        }
         await loadFollows();
       } catch (err) {
         alert(err.message);
@@ -172,18 +182,18 @@
     }
 
     async function updatePref(cb) {
-      const li = cb.closest("li");
-      const atBatCb = li.querySelector('.pref-cb[data-pref="at_bat"]');
-      const onDeckCb = li.querySelector('.pref-cb[data-pref="on_deck"]');
       const playerId = +cb.dataset.id;
+      const field = cb.dataset.pref === "at_bat" ? "notify_at_bat" : "notify_on_deck";
+      cb.disabled = true;
       try {
         await request("PATCH", `/me/follows/${playerId}`, {
-          notify_at_bat: atBatCb.checked,
-          notify_on_deck: onDeckCb.checked,
+          [field]: cb.checked,
         });
       } catch (err) {
         cb.checked = !cb.checked;
         alert(err.message);
+      } finally {
+        cb.disabled = false;
       }
     }
 
@@ -200,13 +210,24 @@
     document.getElementById("search-btn").addEventListener("click", doSearch);
     searchInput.addEventListener("keydown", e => { if (e.key === "Enter") doSearch(); });
 
+    let searchSeq = 0;
+    let searchController = null;
+
     async function doSearch() {
       const q = searchInput.value.trim();
       if (!q) return;
+      const seq = ++searchSeq;
+      if (searchController) {
+        searchController.abort();
+      }
+      searchController = new AbortController();
       searchErr.hidden = true;
       resultsEl.textContent = "Searching…";
       try {
-        const data = await request("GET", `/players/search?q=${encodeURIComponent(q)}`);
+        const data = await request("GET", `/players/search?q=${encodeURIComponent(q)}`, undefined, {
+          signal: searchController.signal,
+        });
+        if (seq !== searchSeq) return;
         if (data.players.length === 0) {
           const empty = document.createElement("div");
           empty.className = "empty";
@@ -239,7 +260,12 @@
           btn.dataset.name = p.full_name;
           btn.dataset.team = p.team ?? "";
           btn.dataset.position = p.position ?? "";
-          btn.textContent = "Follow";
+          if (followedIds.has(Number(p.player_id))) {
+            btn.disabled = true;
+            btn.textContent = "Following";
+          } else {
+            btn.textContent = "Follow";
+          }
           btn.addEventListener("click", () =>
             follow(+btn.dataset.id, btn.dataset.name, btn.dataset.team || null, btn.dataset.position || null, btn)
           );
@@ -249,6 +275,8 @@
         }
         resultsEl.replaceChildren(frag);
       } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (seq !== searchSeq) return;
         resultsEl.replaceChildren();
         searchErr.textContent = err.message;
         searchErr.hidden = false;
@@ -260,6 +288,7 @@
       btn.textContent = "…";
       try {
         await request("POST", "/me/follows", { player_id: playerId, full_name: fullName, team, position });
+        followedIds.add(Number(playerId));
         btn.textContent = "Following";
         await loadFollows();
       } catch (err) {

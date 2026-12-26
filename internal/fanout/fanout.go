@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,10 +31,13 @@ const (
 	defaultMinIdle             = 30 * time.Second
 	defaultReclaimInterval     = 30 * time.Second
 	defaultMaxDeliveryAttempts = 5
+	defaultFanoutConcurrency   = 4
+	defaultDBMaxConns          = 10
 	deliveriesMaxLen           = int64(100000)
 	dlqMaxLen                  = int64(1000)
 	xaddBatchSize              = 100
-	shutdownGrace              = 15 * time.Second
+	processTimeout             = 60 * time.Second
+	finalizeTimeout            = 5 * time.Second
 )
 
 var (
@@ -92,7 +96,12 @@ func pgxDSN(raw string) string {
 
 func connect(ctx context.Context) (*pgxpool.Pool, *goredis.Client, error) {
 	dbURL := pgxDSN(os.Getenv("DATABASE_URL"))
-	pool, err := pgxpool.New(ctx, dbURL)
+	cfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("postgres config: %w", err)
+	}
+	cfg.MaxConns = int32(envInt("DB_MAX_CONNS", defaultDBMaxConns))
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, nil, fmt.Errorf("postgres: %w", err)
 	}
@@ -109,7 +118,9 @@ func connect(ctx context.Context) (*pgxpool.Pool, *goredis.Client, error) {
 }
 
 func ensureGroup(ctx context.Context, rdb *goredis.Client) {
-	rdb.XGroupCreateMkStream(ctx, transitionsStream, fanoutGroup, "0")
+	if err := rdb.XGroupCreateMkStream(ctx, transitionsStream, fanoutGroup, "0").Err(); err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
+		log.Printf("fanout: ensure group: %v", err)
+	}
 }
 
 func consumerName(fallback string) string {
@@ -218,7 +229,7 @@ func reclaimPEL(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, co
 					if entries[0].RetryCount >= int64(maxAttempts) {
 						log.Printf("fanout: dead-lettering msg %s after %d attempts (max %d)",
 							msg.ID, entries[0].RetryCount, maxAttempts)
-						dlCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+						dlCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
 						if dlErr := deadLetter(dlCtx, rdb, msg, "max_attempts"); dlErr != nil {
 							log.Printf("fanout: dead-letter msg %s: %v", msg.ID, dlErr)
 						}
@@ -226,12 +237,12 @@ func reclaimPEL(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, co
 						continue
 					}
 				}
-				procCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+				procCtx, cancel := context.WithTimeout(ctx, processTimeout)
 				processOne(procCtx, pool, rdb, msg.ID, msg.Values)
 				cancel()
 			}
 		}
-		if next == "0-0" || len(msgs) == 0 {
+		if next == "0-0" || next == cursor {
 			return
 		}
 		cursor = next
@@ -258,6 +269,7 @@ func getFollowers(ctx context.Context, pool *pgxpool.Pool, playerID int64, state
 		 FROM users u
 		 JOIN follows f ON u.user_id = f.user_id
 		 WHERE f.player_id = $1
+		   AND (NULLIF(u.notification_target_id, '') IS NOT NULL OR NULLIF(u.device_token, '') IS NOT NULL)
 		   AND (
 		     ($2 = 'on_deck' AND f.notify_on_deck)
 		     OR ($2 != 'on_deck' AND (f.notify_at_bat OR f.notify_on_deck))
@@ -353,11 +365,36 @@ func processOne(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, ms
 	}
 
 	if !anyFailed {
-		if err := rdb.XAck(ctx, transitionsStream, fanoutGroup, msgID).Err(); err != nil {
+		ackCtx, cancel := context.WithTimeout(context.Background(), finalizeTimeout)
+		if err := rdb.XAck(ackCtx, transitionsStream, fanoutGroup, msgID).Err(); err != nil {
 			log.Printf("fanout: xack msg %s: %v", msgID, err)
 		}
+		cancel()
 		fanoutProcessingDuration.Observe(time.Since(start).Seconds())
 	}
+}
+
+func processBatch(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, msgs []goredis.XMessage, concurrency int) {
+	if len(msgs) == 0 {
+		return
+	}
+	if concurrency <= 0 {
+		concurrency = defaultFanoutConcurrency
+	}
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for _, msg := range msgs {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(m goredis.XMessage) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			procCtx, cancel := context.WithTimeout(ctx, processTimeout)
+			processOne(procCtx, pool, rdb, m.ID, m.Values)
+			cancel()
+		}(msg)
+	}
+	wg.Wait()
 }
 
 func fanoutOnce() error {
@@ -410,6 +447,7 @@ func runFanout() error {
 	minIdle := envDurationMs("PEL_MIN_IDLE_MS", defaultMinIdle)
 	reclaimInterval := envDurationMs("PEL_RECLAIM_INTERVAL_MS", defaultReclaimInterval)
 	maxAttempts := envInt("MAX_DELIVERY_ATTEMPTS", defaultMaxDeliveryAttempts)
+	concurrency := envInt("FANOUT_CONCURRENCY", defaultFanoutConcurrency)
 
 	ensureGroup(ctx, rdb)
 	reclaimPEL(ctx, pool, rdb, consumer, minIdle, maxAttempts)
@@ -422,7 +460,7 @@ func runFanout() error {
 		readBlock = reclaimInterval
 	}
 
-	log.Printf("Fanout worker started (consumer=%s).", consumer)
+	log.Printf("Fanout worker started (consumer=%s, concurrency=%d).", consumer, concurrency)
 
 	for {
 		if ctx.Err() != nil {
@@ -457,6 +495,10 @@ func runFanout() error {
 				log.Println("Fanout worker shutting down.")
 				return nil
 			}
+			if strings.Contains(err.Error(), "NOGROUP") {
+				ensureGroup(ctx, rdb)
+				continue
+			}
 			if err != goredis.Nil {
 				log.Printf("Fanout worker error: %v", err)
 				select {
@@ -468,16 +510,10 @@ func runFanout() error {
 			}
 			continue
 		}
+		var msgs []goredis.XMessage
 		for _, stream := range results {
-			for _, msg := range stream.Messages {
-				procCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
-				processOne(procCtx, pool, rdb, msg.ID, msg.Values)
-				cancel()
-				if ctx.Err() != nil {
-					log.Println("Fanout worker shutting down.")
-					return nil
-				}
-			}
+			msgs = append(msgs, stream.Messages...)
 		}
+		processBatch(ctx, pool, rdb, msgs, concurrency)
 	}
 }

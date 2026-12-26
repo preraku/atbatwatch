@@ -33,6 +33,10 @@ mv "$TMP_FILE" "$BACKUP_DIR/$FILENAME"
 
 echo "[backup] wrote $BACKUP_DIR/$FILENAME ($(du -sh "$BACKUP_DIR/$FILENAME" | cut -f1))"
 
+# Prune local backups older than RETENTION_DAYS before syncing so expired
+# backups are deleted remotely on the same run.
+find "$BACKUP_DIR" -name "*.sql.gz" -mtime "+$RETENTION_DAYS" -delete
+
 # Upload to Hetzner Storage Box if configured
 if [[ -n "$STORAGE_BOX_HOST" && -n "$STORAGE_BOX_USER" ]]; then
     echo "[backup] syncing to storage box"
@@ -45,6 +49,4 @@ else
     echo "[backup] STORAGE_BOX_HOST/USER not set — skipping remote sync"
 fi
 
-# Prune local backups older than RETENTION_DAYS
-find "$BACKUP_DIR" -name "*.sql.gz" -mtime "+$RETENTION_DAYS" -delete
 echo "[backup] done"

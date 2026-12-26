@@ -148,3 +148,105 @@ async def test_slow_webhook_does_not_block_fast_follower(
     assert span < 0.3, (
         f"Expected concurrent delivery of 3 slow (0.4s) webhooks (span < 0.3s), got {span:.2f}s"
     )
+
+
+async def test_discord_429_respects_retry_after_and_delivers_immediately(
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker
+):
+    """A Discord 429 with a short Retry-After header is retried inline within a
+    single delivery pass instead of waiting for a 30s PEL reclaim."""
+    webhook_id = f"ratelimit-{uuid.uuid4()}"
+    await _create_follower_with_webhook_id(http, webhook_id)
+    _configure_stub(mlb_stub)
+
+    run_worker("poller", "poll-once")
+    run_worker("fanout", "fanout-once")
+    run_worker("delivery", "delivery-once")
+
+    captured = webhook_capture.get_captured(webhook_id=webhook_id)
+    assert len(captured) == 2
+    assert captured[0]["status"] == 429
+    assert captured[1]["status"] == 200
+
+    log_count = await db.fetchval(
+        "SELECT COUNT(*) FROM notification_log WHERE status = 'sent'"
+    )
+    assert log_count == 1
+
+    pending = await redis_client.xpending("events:deliveries", "delivery-group")
+    assert pending["pending"] == 0
+
+
+async def test_workers_self_heal_after_redis_flush_nogroup(
+    mlb_stub, redis_client, webhook_capture, db, http, run_worker, start_worker
+):
+    """If Redis is flushed while fanout and delivery workers are running, both
+    recreate their consumer groups on NOGROUP and resume delivering alerts."""
+    webhook_id = str(uuid.uuid4())
+    await _create_follower_with_webhook_id(http, webhook_id)
+    _configure_stub(mlb_stub)
+
+    with (
+        start_worker("run-fanout", env={"PEL_RECLAIM_INTERVAL_MS": "100"}),
+        start_worker("run-delivery", env={"PEL_RECLAIM_INTERVAL_MS": "100"}),
+    ):
+        time.sleep(0.2)
+        await redis_client.flushdb()
+        time.sleep(0.3)
+
+        run_worker("poller", "poll-once")
+
+        deadline = time.monotonic() + 5.0
+        captured: list[dict] = []
+        while time.monotonic() < deadline:
+            captured = webhook_capture.get_captured(webhook_id=webhook_id)
+            if captured:
+                break
+            time.sleep(0.05)
+
+    assert len(captured) == 1
+    assert captured[0]["status"] == 200
+    assert "AT BAT" in captured[0]["body"]["embeds"][0]["title"]
+
+
+async def test_notification_log_prunes_old_rows(db, run_worker):
+    """Old notification_log rows beyond retention days are pruned while recent
+    rows are preserved."""
+    user_id = await db.fetchval(
+        "INSERT INTO users (email, notification_target_type, notification_target_id) "
+        "VALUES ($1, 'discord', 'http://x.invalid') RETURNING user_id",
+        f"prune-{uuid.uuid4()}@example.com",
+    )
+    await db.execute(
+        "INSERT INTO players (player_id, full_name) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        _BATTER_ID,
+        _BATTER_NAME,
+    )
+    old_event = str(uuid.uuid4())
+    recent_event = str(uuid.uuid4())
+    await db.execute(
+        "INSERT INTO notification_log (event_id, user_id, player_id, state, status, sent_at) "
+        "VALUES ($1, $2, $3, 'at_bat', 'sent', NOW() - INTERVAL '10 days')",
+        old_event,
+        user_id,
+        _BATTER_ID,
+    )
+    await db.execute(
+        "INSERT INTO notification_log (event_id, user_id, player_id, state, status, sent_at) "
+        "VALUES ($1, $2, $3, 'at_bat', 'sent', NOW() - INTERVAL '1 day')",
+        recent_event,
+        user_id,
+        _BATTER_ID,
+    )
+
+    run_worker(
+        "delivery",
+        "delivery-once",
+        env={
+            "NOTIFICATION_LOG_PRUNE_ON_START": "true",
+            "NOTIFICATION_LOG_RETENTION_DAYS": "7",
+        },
+    )
+
+    remaining = await db.fetch("SELECT event_id FROM notification_log")
+    assert [r["event_id"] for r in remaining] == [recent_event]

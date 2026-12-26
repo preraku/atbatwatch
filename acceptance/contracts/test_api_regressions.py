@@ -209,6 +209,129 @@ async def test_player_search_batches_lookups_handles_7_digit_ids_and_caches(
     )
 
 
+async def test_player_search_finds_mlb_star_past_50_minor_leaguers(http, db, mlb_stub):
+    """When a common-name search returns >50 minor leaguers ahead of an MLB
+    player, search keeps batching instead of truncating at index 50."""
+    _, token, _ = await _signup_user(http)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    query = f"Garcia{uuid.uuid4().hex[:6]}"
+    minor_ids = list(range(800001, 800056))  # 55 minor leaguers
+    star_id = 671277
+
+    search_people = [
+        {"id": pid, "fullName": f"Minor Player {pid}", "active": True}
+        for pid in minor_ids
+    ] + [{"id": star_id, "fullName": "Luis Garcia Jr.", "active": True}]
+
+    batch_people = [
+        {
+            "id": pid,
+            "fullName": f"Minor Player {pid}",
+            "currentTeam": {"id": 500, "name": "AAA Club", "parentOrgId": 120},
+            "primaryPosition": {"abbreviation": "SS"},
+        }
+        for pid in minor_ids
+    ] + [
+        {
+            "id": star_id,
+            "fullName": "Luis Garcia Jr.",
+            "currentTeam": {"id": 120, "name": "Washington Nationals"},
+            "primaryPosition": {"abbreviation": "2B"},
+        }
+    ]
+
+    mlb_stub.configure(
+        people_search_json=json.dumps({"people": search_people}),
+        people_batch_json=json.dumps({"people": batch_people}),
+    )
+
+    resp = await http.get("/players/search", params={"q": query}, headers=auth)
+    assert resp.status_code == 200
+    players = resp.json()["players"]
+    assert [p["player_id"] for p in players] == [star_id]
+    assert players[0]["team"] == "Washington Nationals"
+
+
+async def test_follow_updates_traded_player_team_without_changing_name(http, db):
+    """Following a traded player updates team/position with fresh values while
+    preserving the original player full_name."""
+    _, token_a, _ = await _signup_user(http)
+    _, token_b, _ = await _signup_user(http)
+    auth_a = {"Authorization": f"Bearer {token_a}"}
+    auth_b = {"Authorization": f"Bearer {token_b}"}
+
+    r_a = await http.post(
+        "/me/follows",
+        json={
+            "player_id": 669016,
+            "full_name": "Brandon Marsh",
+            "team": "Old Team",
+            "position": "LF",
+        },
+        headers=auth_a,
+    )
+    assert r_a.status_code == 201
+
+    r_b = await http.post(
+        "/me/follows",
+        json={
+            "player_id": 669016,
+            "full_name": "Spoofed Name",
+            "team": "New Team",
+            "position": "CF",
+        },
+        headers=auth_b,
+    )
+    assert r_b.status_code == 201
+
+    follows = (await http.get("/me/follows", headers=auth_a)).json()["follows"]
+    assert len(follows) == 1
+    assert follows[0]["full_name"] == "Brandon Marsh"
+    assert follows[0]["team"] == "New Team"
+    assert follows[0]["position"] == "CF"
+
+
+async def test_oversized_fields_return_422_not_500(http, db):
+    """Inputs exceeding DB VARCHAR column limits are rejected with 422."""
+    r_email = await http.post(
+        "/auth/signup",
+        json={"email": ("a" * 250) + "@ex.com", "password": "pass"},
+    )
+    assert r_email.status_code == 422
+
+    r_hook = await http.post(
+        "/auth/signup",
+        json={
+            "email": f"longhook-{uuid.uuid4()}@example.com",
+            "password": "pass",
+            "discord_webhook": "https://discord.com/api/webhooks/1/" + ("x" * 1020),
+        },
+    )
+    assert r_hook.status_code == 422
+
+    _, token, _ = await _signup_user(http)
+    auth = {"Authorization": f"Bearer {token}"}
+
+    r_team = await http.post(
+        "/me/follows",
+        json={"player_id": 669016, "full_name": "Brandon Marsh", "team": "T" * 101},
+        headers=auth,
+    )
+    assert r_team.status_code == 422
+
+    r_pos = await http.post(
+        "/me/follows",
+        json={
+            "player_id": 669016,
+            "full_name": "Brandon Marsh",
+            "position": "P" * 21,
+        },
+        headers=auth,
+    )
+    assert r_pos.status_code == 422
+
+
 async def _signup_user(http) -> tuple[str, str, str]:
     email = f"api-reg-{uuid.uuid4()}@example.com"
     resp = await http.post(
