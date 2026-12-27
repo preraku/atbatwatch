@@ -28,6 +28,8 @@ jobs:
       BASE_IMAGE: ghcr.io/preraku/atbatwatch-base
       MIGRATE_IMAGE: ghcr.io/preraku/atbatwatch-migrate
       STUBS_IMAGE: ghcr.io/preraku/atbatwatch-stubs
+      POSTGRES_IMAGE: mirror.gcr.io/library/postgres:16-alpine
+      REDIS_IMAGE: mirror.gcr.io/library/redis:7-alpine
       CRANE_VERSION: v0.22.1
       SHOULD_DEPLOY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
       REFRESH_IMAGES: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
@@ -222,9 +224,9 @@ jobs:
           (
             set -euo pipefail
             t_db=$(date +%s%3N)
-            docker pull -q postgres:16-alpine &
+            ( docker pull -q "${POSTGRES_IMAGE}" || ( docker pull -q postgres:16-alpine && docker tag postgres:16-alpine "${POSTGRES_IMAGE}" ) ) &
             p_pg=$!
-            docker pull -q redis:7-alpine &
+            ( docker pull -q "${REDIS_IMAGE}" || ( docker pull -q redis:7-alpine && docker tag redis:7-alpine "${REDIS_IMAGE}" ) ) &
             p_rd=$!
             fail=0
             wait "$p_pg" || fail=1
