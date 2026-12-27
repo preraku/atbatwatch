@@ -47,8 +47,8 @@ Add `--json` for structured data, or pass explicit run IDs:
 .agents/skills/ci-benchmark/scripts/parse_run.py <run_id> [<run_id> ...]
 ```
 
-Compare observed warm/cold medians and slowest-test lines against the recent
-entries in [references/baselines.md](./references/baselines.md). Check runner
+Compare observed warm/cold medians and slowest-test lines against the current
+snapshot in [references/baselines.md](./references/baselines.md). Check runner
 regions before calling a shift a regression.
 
 ## Mode 2: Active A/B Benchmarking
@@ -77,9 +77,12 @@ Note: branch trials usually skip production deploy steps (`SHOULD_DEPLOY=false`)
 Compare branch runs against branch baselines, or add the observed deploy phase
 median from recent `main` runs via `parse_run.py --branch main --last 5`.
 
-When an optimization lands on `main`, append the new verified warm/cold medians
-(date, commit SHA, run IDs, regions, key phase changes) to
-[references/baselines.md](./references/baselines.md).
+When a workflow change lands on `main`, overwrite
+[references/baselines.md](./references/baselines.md) with the new verified
+current snapshot (date, commit SHA, run IDs, regions, warm/cold/docs-only
+totals, and per-phase medians) — keep it single-snapshot without historical
+rounds or speedup-percentage claims to avoid anchoring future audits. Git
+history preserves past snapshots.
 
 ## Timing Marker Convention
 
