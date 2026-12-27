@@ -72,3 +72,4 @@ See `docs/testing_strategy.md` for the wire contracts the suite pins and `docs/t
 - `docs/mlb_api.md` — MLB Stats API endpoints and offense-state payload shape
 - `docs/scale_up_plan.md` — system design, data model, and scaling path to ~1M users
 - `docs/agent_frontend_testing.md` — how to verify frontend changes against the local stack
+- `.agents/skills/ci-benchmark/SKILL.md` — warm/cold CI benchmarking, phase-timing audits, and baselines

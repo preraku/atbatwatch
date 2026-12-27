@@ -23,6 +23,7 @@ jobs:
       contents: read
       packages: write
     env:
+      CACHE_EPOCH: v2
       IMAGE: ghcr.io/preraku/atbatwatch
       BASE_IMAGE: ghcr.io/preraku/atbatwatch-base
       MIGRATE_IMAGE: ghcr.io/preraku/atbatwatch-migrate
@@ -45,8 +46,8 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-race-v2-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
-          restore-keys: go-race-v2-${{ runner.os }}-
+          key: go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-
 
       - name: Cache crane CLI
         uses: actions/cache@v5
@@ -67,6 +68,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
+          T_STEP=$(date +%s%3N)
           mkdir -p "$HOME/.local/bin"
           if [[ ! -x "$HOME/.local/bin/crane" ]]; then
             curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
@@ -193,6 +195,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           echo "Deploy plan: deploy=${SHOULD_DEPLOY} refresh=${REFRESH_IMAGES} app=${APP_CHANGED} base=${BASE_CHANGED} migrate_files=${MIGRATE_FILES_CHANGED} migrate_image=${MIGRATE_IMAGE_CHANGED} stubs_image=${STUBS_IMAGE_CHANGED} infra=${INFRA_CHANGED} build_base=${NEED_BUILD_BASE} build_migrate=${NEED_BUILD_MIGRATE} build_stubs=${NEED_BUILD_STUBS} ssh=${NEED_SSH}"
+          ms=$(( $(date +%s%3N) - T_STEP ))
+          printf '[ci-timing] overhead/detect_changes=%d.%03d\n' "$((ms / 1000))" "$((ms % 1000))"
 
       - name: Lint, Go test -race, build, and acceptance tests
         if: github.event_name != 'schedule'
@@ -203,12 +207,17 @@ jobs:
           NEED_BUILD_STUBS: ${{ steps.changes.outputs.need_build_stubs }}
         run: |
           export BUILDX_NO_DEFAULT_ATTESTATIONS=1
+          emit_timing() {
+            local ms=$(( $(date +%s%3N) - $2 ))
+            printf '[ci-timing] %s=%d.%03d\n' "$1" "$((ms / 1000))" "$((ms % 1000))"
+          }
 
           # Phase 1: Overlap Docker pulls/builds with lint, shellcheck, and Linux binary compile
           DOCKER_PREP_LOG=/tmp/docker_prep.log
           : > "$DOCKER_PREP_LOG"
           (
             set -euo pipefail
+            t_prep=$(date +%s%3N)
             pids=()
             docker pull -q postgres:16-alpine &
             pids+=($!)
@@ -245,18 +254,33 @@ jobs:
                 fail=1
               fi
             done
+            emit_timing "build/docker_prep" "$t_prep"
             exit "$fail"
           ) >"$DOCKER_PREP_LOG" 2>&1 &
           DOCKER_PREP_PID=$!
 
+          t=$(date +%s%3N)
           uv sync --no-default-groups --group ci --no-install-project
+          emit_timing "lint/uv_sync" "$t"
+
+          t=$(date +%s%3N)
           uv run --no-project ruff check acceptance/
           uv run --no-project ruff format --check acceptance/
+          emit_timing "lint/ruff" "$t"
+
+          t=$(date +%s%3N)
           shellcheck deploy/*.sh
+          emit_timing "lint/shellcheck" "$t"
+
           mkdir -p .build
+          t=$(date +%s%3N)
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o .build/atbatwatch ./cmd/atbatwatch
           chmod 0755 .build/atbatwatch
+          emit_timing "build/go" "$t"
+
+          t=$(date +%s%3N)
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
+          emit_timing "build/go_vet" "$t"
 
           DOCKER_PREP_EXIT=0
           wait "$DOCKER_PREP_PID" || DOCKER_PREP_EXIT=$?
@@ -269,26 +293,37 @@ jobs:
 
           # Phase 2: Build api directly (skips Compose Bake for migrate/stubs), then run acceptance + go test -race.
           # Overlap on warm Go cache; run sequentially on cold cache to avoid CPU thrashing on the runner.
+          t=$(date +%s%3N)
           docker build \
             --target prebuilt-base \
             --build-arg "APP_BASE_IMAGE=${BASE_IMAGE}:latest" \
             --file docker/app.prebuilt.Dockerfile \
             --tag atbatwatch-app:latest \
             .build
+          emit_timing "build/api_image" "$t"
 
           if [[ "$GO_CACHE_HIT" == "true" ]]; then
             GO_TESTS_LOG=/tmp/go_tests.log
             : > "$GO_TESTS_LOG"
-            go test -race -count=1 -vet=off ./... >"$GO_TESTS_LOG" 2>&1 &
+            (
+              set -euo pipefail
+              t_go=$(date +%s%3N)
+              go test -race -count=1 -vet=off ./...
+              emit_timing "test/go_race" "$t_go"
+            ) >"$GO_TESTS_LOG" 2>&1 &
             GO_TEST_PID=$!
 
             FG_EXIT=0
             {
+              t=$(date +%s%3N)
               MIGRATE_IMAGE="${MIGRATE_IMAGE}:latest" \
               STUBS_IMAGE="${STUBS_IMAGE}:latest" \
                 docker compose -f docker-compose.acceptance.yml up -d --no-build --wait
+              emit_timing "test/compose_up" "$t"
 
-              uv run --no-project pytest acceptance/ -v
+              t=$(date +%s%3N)
+              uv run --no-project pytest acceptance/ -v --durations=5
+              emit_timing "test/acceptance" "$t"
             } || FG_EXIT=$?
 
             GO_TEST_EXIT=0
@@ -304,14 +339,20 @@ jobs:
               exit "$GO_TEST_EXIT"
             fi
           else
+            t=$(date +%s%3N)
             MIGRATE_IMAGE="${MIGRATE_IMAGE}:latest" \
             STUBS_IMAGE="${STUBS_IMAGE}:latest" \
               docker compose -f docker-compose.acceptance.yml up -d --no-build --wait
+            emit_timing "test/compose_up" "$t"
 
-            uv run --no-project pytest acceptance/ -v
+            t=$(date +%s%3N)
+            uv run --no-project pytest acceptance/ -v --durations=5
+            emit_timing "test/acceptance" "$t"
 
             echo "::group::Go test -race"
+            t=$(date +%s%3N)
             go test -race -count=1 -vet=off ./...
+            emit_timing "test/go_race" "$t"
             echo "::endgroup::"
           fi
 
@@ -319,6 +360,11 @@ jobs:
         if: github.event_name == 'schedule'
         run: |
           export BUILDX_NO_DEFAULT_ATTESTATIONS=1
+          emit_timing() {
+            local ms=$(( $(date +%s%3N) - $2 ))
+            printf '[ci-timing] %s=%d.%03d\n' "$1" "$((ms / 1000))" "$((ms % 1000))"
+          }
+          t_prep=$(date +%s%3N)
           pids=()
           docker build --pull --file docker/app.base.Dockerfile --tag "${BASE_IMAGE}:latest" . &
           pids+=($!)
@@ -327,12 +373,23 @@ jobs:
           docker build --pull --file acceptance/Dockerfile --tag "${STUBS_IMAGE}:latest" . &
           pids+=($!)
 
+          t=$(date +%s%3N)
           shellcheck deploy/*.sh
+          emit_timing "lint/shellcheck" "$t"
+
           mkdir -p .build
+          t=$(date +%s%3N)
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o .build/atbatwatch ./cmd/atbatwatch
           chmod 0755 .build/atbatwatch
+          emit_timing "build/go" "$t"
+
+          t=$(date +%s%3N)
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
+          emit_timing "build/go_vet" "$t"
+
+          t=$(date +%s%3N)
           go test -race -count=1 -vet=off ./...
+          emit_timing "test/go_race" "$t"
 
           fail=0
           for pid in "${pids[@]}"; do
@@ -340,6 +397,7 @@ jobs:
               fail=1
             fi
           done
+          emit_timing "build/docker_prep" "$t_prep"
           exit "$fail"
 
       - name: Push images to GHCR
@@ -350,6 +408,7 @@ jobs:
           NEED_BUILD_MIGRATE: ${{ steps.changes.outputs.need_build_migrate }}
           NEED_BUILD_STUBS: ${{ steps.changes.outputs.need_build_stubs }}
         run: |
+          T_STEP=$(date +%s%3N)
           SHORT_SHA="${GITHUB_SHA::7}"
 
           # Push helper images in parallel; base must be in GHCR before crane append runs
@@ -393,6 +452,8 @@ jobs:
               fi
             fi
           done
+          ms=$(( $(date +%s%3N) - T_STEP ))
+          printf '[ci-timing] deploy/ghcr_push=%d.%03d\n' "$((ms / 1000))" "$((ms % 1000))"
           exit "$fail"
 
       - name: Deploy to Hetzner CX22
@@ -424,6 +485,7 @@ jobs:
           MIGRATE_IMAGE_CHANGED: ${{ steps.changes.outputs.migrate_image_changed }}
           INFRA_CHANGED: ${{ steps.changes.outputs.infra_changed }}
         run: |
+          T_STEP=$(date +%s%3N)
           trap 'rm -f /tmp/deploy_key /tmp/app.env' EXIT
           echo "$DEPLOY_KEY" > /tmp/deploy_key
           chmod 600 /tmp/deploy_key
@@ -537,3 +599,5 @@ jobs:
               "REFRESH_IMAGES=${REFRESH_IMAGES} APP_CHANGED=${APP_CHANGED} MIGRATE_FILES_CHANGED=${MIGRATE_FILES_CHANGED} MIGRATE_IMAGE_CHANGED=${MIGRATE_IMAGE_CHANGED} INFRA_CHANGED=${INFRA_CHANGED} DEPLOY_SHA=${GITHUB_SHA::7} bash -s"
 
           rm -f /tmp/deploy_key /tmp/app.env
+          ms=$(( $(date +%s%3N) - T_STEP ))
+          printf '[ci-timing] deploy/hetzner=%d.%03d\n' "$((ms / 1000))" "$((ms % 1000))"
