@@ -23,10 +23,10 @@ _LIVE_SCHEDULE_PATH = "schedule/schedule_823475_live.json"
 _LIVE_FEED_PATH = "live_feed/in_progress_game_823475.json"
 
 # How long to let the poller loop run per test (seconds)
-_RUN_SECONDS = 0.9
+_RUN_SECONDS = 0.45
 
 # Poll interval injected into the poller container for rate tests (milliseconds)
-_FAST_INTERVAL_MS = "100"
+_FAST_INTERVAL_MS = "50"
 
 
 def _schedule_json(games: list[dict]) -> str:
@@ -79,7 +79,7 @@ def _stub_stats() -> dict:
 def test_idle_day_low_schedule_call_rate(stack, mlb_stub, start_worker):
     """When no games are live and none are imminent, the schedule endpoint is
     called only for the initial look-ahead (today + tomorrow), then the poller
-    sleeps for up to 2 hours.  In a 0.9s window it must make at most 3
+    sleeps for up to 2 hours.  In a 0.45s window it must make at most 3
     schedule calls total."""
     # All terminal games — nothing to wake up for today or tomorrow.
     mlb_stub.configure(
@@ -116,7 +116,7 @@ def test_future_game_long_sleep(stack, mlb_stub, start_worker):
 
 def test_live_game_normal_poll_rate(stack, mlb_stub, start_worker):
     """When a game is live, the poller must poll at roughly the normal interval.
-    With POLL_INTERVAL_MS=100 and a 0.9s window we expect ≥5 schedule calls."""
+    With POLL_INTERVAL_MS=50 and a 0.45s window we expect ≥5 schedule calls."""
     mlb_stub.configure(
         schedule_path=_LIVE_SCHEDULE_PATH,
         game_pk=_LIVE_GAME_PK,
@@ -127,6 +127,6 @@ def test_live_game_normal_poll_rate(stack, mlb_stub, start_worker):
 
     calls = _stub_stats()["schedule"]
     assert calls >= 5, (
-        f"Expected ≥5 schedule calls during live game (interval=100ms, window=0.9s), got {calls}. "
+        f"Expected ≥5 schedule calls during live game (interval=50ms, window=0.45s), got {calls}. "
         "Poller may be sleeping too long during live games."
     )
