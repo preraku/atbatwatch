@@ -1,4 +1,5 @@
 // Command atbatwatch runs the AtBatWatch API server and background workers.
+// Subcommands: run-api, run-poller, run-fanout, run-delivery, and one-shot tools.
 package main
 
 import (
