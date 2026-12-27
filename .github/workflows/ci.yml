@@ -32,35 +32,7 @@ jobs:
       SHOULD_DEPLOY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
       REFRESH_IMAGES: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      - name: Cache Go modules and build cache (including -race)
-        id: go-cache
-        uses: actions/cache@v5
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
-          restore-keys: go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-
-
-      - name: Cache crane CLI
-        uses: actions/cache@v5
-        with:
-          path: ~/.local/bin
-          key: crane-${{ runner.os }}-${{ env.CRANE_VERSION }}
-
-      - uses: astral-sh/setup-uv@v8.1.0
-        if: github.event_name != 'schedule'
-        with:
-          enable-cache: true
-
-      - name: Detect changes & prepare registry tools
+      - name: Detect changes
         id: changes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -69,24 +41,14 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
         run: |
           T_STEP=$(date +%s%3N)
-          mkdir -p "$HOME/.local/bin"
-          if [[ ! -x "$HOME/.local/bin/crane" ]]; then
-            curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
-              | tar -xz -C "$HOME/.local/bin" crane
-            chmod 0755 "$HOME/.local/bin/crane"
-          fi
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-          if "$HOME/.local/bin/crane" auth login ghcr.io -u "${GITHUB_ACTOR}" -p "${GH_TOKEN}" >/dev/null 2>&1; then
-            echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null 2>&1 || true
-          fi
-
           APP_CHANGED="false"
           BASE_CHANGED="false"
           MIGRATE_FILES_CHANGED="false"
           MIGRATE_IMAGE_CHANGED="false"
           STUBS_IMAGE_CHANGED="false"
           INFRA_CHANGED="false"
+          RUN_BACKEND="false"
+          RUN_SHELLCHECK="false"
 
           if [[ "$REFRESH_IMAGES" == "true" ]]; then
             APP_CHANGED="true"
@@ -94,6 +56,8 @@ jobs:
             MIGRATE_IMAGE_CHANGED="true"
             STUBS_IMAGE_CHANGED="true"
             INFRA_CHANGED="true"
+            RUN_BACKEND="true"
+            RUN_SHELLCHECK="true"
           else
             BASE_SHA=""
             if [[ "$SHOULD_DEPLOY" == "true" ]]; then
@@ -121,15 +85,19 @@ jobs:
               fi
             fi
 
-            if [[ "$COMPARE_OK" != "true" ]]; then
+            if [[ "$COMPARE_OK" != "true" || -z "$CHANGED" ]]; then
               if [[ "$SHOULD_DEPLOY" == "true" ]]; then
                 APP_CHANGED="true"
                 MIGRATE_FILES_CHANGED="true"
                 INFRA_CHANGED="true"
               fi
-              BASE_CHANGED="true"
-              MIGRATE_IMAGE_CHANGED="true"
-              STUBS_IMAGE_CHANGED="true"
+              if [[ "$COMPARE_OK" != "true" ]]; then
+                BASE_CHANGED="true"
+                MIGRATE_IMAGE_CHANGED="true"
+                STUBS_IMAGE_CHANGED="true"
+              fi
+              RUN_BACKEND="true"
+              RUN_SHELLCHECK="true"
             else
               if echo "$CHANGED" | grep -qE '^(cmd/|internal/|go\.mod$|go\.sum$|docker/app(\.base)?\.Dockerfile$)'; then
                 APP_CHANGED="true"
@@ -149,32 +117,27 @@ jobs:
               if echo "$CHANGED" | grep -qE '^(docker-compose\.prod\.yml$|Caddyfile$|prometheus\.yml$|prometheus-alerts\.yml$|grafana/)'; then
                 INFRA_CHANGED="true"
               fi
+              if echo "$CHANGED" | grep -qE '^(cmd/|internal/|go\.mod$|go\.sum$|migrations/|alembic\.ini$|docker/|docker-compose\.acceptance(\.ci)?\.yml$|docker-compose\.prod\.yml$|acceptance/|fixtures/|pyproject\.toml$|uv\.lock$|\.github/workflows/ci\.yml$)'; then
+                RUN_BACKEND="true"
+                RUN_SHELLCHECK="true"
+              elif echo "$CHANGED" | grep -qE '^deploy/.*\.sh$'; then
+                RUN_SHELLCHECK="true"
+              fi
             fi
           fi
 
-          # Check GHCR manifests in parallel so missing helper images are built and cached
-          BASE_OK="/tmp/manifest_base"
-          MIGRATE_OK="/tmp/manifest_migrate"
-          STUBS_OK="/tmp/manifest_stubs"
-          rm -f "$BASE_OK" "$MIGRATE_OK" "$STUBS_OK"
-          ( "$HOME/.local/bin/crane" manifest "${BASE_IMAGE}:latest" >/dev/null 2>&1 && touch "$BASE_OK" ) &
-          ( "$HOME/.local/bin/crane" manifest "${MIGRATE_IMAGE}:latest" >/dev/null 2>&1 && touch "$MIGRATE_OK" ) &
-          ( "$HOME/.local/bin/crane" manifest "${STUBS_IMAGE}:latest" >/dev/null 2>&1 && touch "$STUBS_OK" ) &
-          wait
-
           NEED_BUILD_BASE="false"
-          if [[ "$BASE_CHANGED" == "true" || "$REFRESH_IMAGES" == "true" || ! -f "$BASE_OK" ]]; then
+          if [[ "$BASE_CHANGED" == "true" || "$REFRESH_IMAGES" == "true" ]]; then
             NEED_BUILD_BASE="true"
           fi
           NEED_BUILD_MIGRATE="false"
-          if [[ "$MIGRATE_IMAGE_CHANGED" == "true" || "$REFRESH_IMAGES" == "true" || ! -f "$MIGRATE_OK" ]]; then
+          if [[ "$MIGRATE_IMAGE_CHANGED" == "true" || "$REFRESH_IMAGES" == "true" ]]; then
             NEED_BUILD_MIGRATE="true"
           fi
           NEED_BUILD_STUBS="false"
-          if [[ "$STUBS_IMAGE_CHANGED" == "true" || "$REFRESH_IMAGES" == "true" || ! -f "$STUBS_OK" ]]; then
+          if [[ "$STUBS_IMAGE_CHANGED" == "true" || "$REFRESH_IMAGES" == "true" ]]; then
             NEED_BUILD_STUBS="true"
           fi
-          rm -f "$BASE_OK" "$MIGRATE_OK" "$STUBS_OK"
 
           NEED_SSH="false"
           if [[ "$SHOULD_DEPLOY" == "true" && ( "$REFRESH_IMAGES" == "true" || "$APP_CHANGED" == "true" || "$MIGRATE_FILES_CHANGED" == "true" || "$MIGRATE_IMAGE_CHANGED" == "true" || "$INFRA_CHANGED" == "true" ) ]]; then
@@ -182,6 +145,8 @@ jobs:
           fi
 
           {
+            echo "run_backend=${RUN_BACKEND}"
+            echo "run_shellcheck=${RUN_SHELLCHECK}"
             echo "app_changed=${APP_CHANGED}"
             echo "base_changed=${BASE_CHANGED}"
             echo "migrate_files_changed=${MIGRATE_FILES_CHANGED}"
@@ -194,14 +159,50 @@ jobs:
             echo "need_ssh=${NEED_SSH}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Deploy plan: deploy=${SHOULD_DEPLOY} refresh=${REFRESH_IMAGES} app=${APP_CHANGED} base=${BASE_CHANGED} migrate_files=${MIGRATE_FILES_CHANGED} migrate_image=${MIGRATE_IMAGE_CHANGED} stubs_image=${STUBS_IMAGE_CHANGED} infra=${INFRA_CHANGED} build_base=${NEED_BUILD_BASE} build_migrate=${NEED_BUILD_MIGRATE} build_stubs=${NEED_BUILD_STUBS} ssh=${NEED_SSH}"
+          echo "Deploy plan: deploy=${SHOULD_DEPLOY} refresh=${REFRESH_IMAGES} backend=${RUN_BACKEND} shellcheck=${RUN_SHELLCHECK} app=${APP_CHANGED} base=${BASE_CHANGED} migrate_files=${MIGRATE_FILES_CHANGED} migrate_image=${MIGRATE_IMAGE_CHANGED} stubs_image=${STUBS_IMAGE_CHANGED} infra=${INFRA_CHANGED} build_base=${NEED_BUILD_BASE} build_migrate=${NEED_BUILD_MIGRATE} build_stubs=${NEED_BUILD_STUBS} ssh=${NEED_SSH}"
           ms=$(( $(date +%s%3N) - T_STEP ))
           printf '[ci-timing] overhead/detect_changes=%d.%03d\n' "$((ms / 1000))" "$((ms % 1000))"
 
+      - uses: actions/checkout@v6
+        if: steps.changes.outputs.run_backend == 'true' || steps.changes.outputs.run_shellcheck == 'true'
+
+      - uses: actions/setup-go@v7
+        if: steps.changes.outputs.run_backend == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Cache Go modules and build cache (including -race)
+        id: go-cache
+        if: steps.changes.outputs.run_backend == 'true'
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-
+
+      - uses: astral-sh/setup-uv@v8.1.0
+        if: github.event_name != 'schedule' && steps.changes.outputs.run_backend == 'true'
+        with:
+          enable-cache: true
+
+      - name: Shellcheck (deploy scripts only)
+        if: steps.changes.outputs.run_backend != 'true' && steps.changes.outputs.run_shellcheck == 'true'
+        run: |
+          T_STEP=$(date +%s%3N)
+          shellcheck deploy/*.sh
+          ms=$(( $(date +%s%3N) - T_STEP ))
+          printf '[ci-timing] lint/shellcheck=%d.%03d\n' "$((ms / 1000))" "$((ms % 1000))"
+
       - name: Lint, Go test -race, build, and acceptance tests
-        if: github.event_name != 'schedule'
+        id: ci
+        if: github.event_name != 'schedule' && steps.changes.outputs.run_backend == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           GO_CACHE_HIT: ${{ steps.go-cache.outputs.cache-hit }}
+          APP_CHANGED: ${{ steps.changes.outputs.app_changed }}
           NEED_BUILD_BASE: ${{ steps.changes.outputs.need_build_base }}
           NEED_BUILD_MIGRATE: ${{ steps.changes.outputs.need_build_migrate }}
           NEED_BUILD_STUBS: ${{ steps.changes.outputs.need_build_stubs }}
@@ -212,39 +213,60 @@ jobs:
             printf '[ci-timing] %s=%d.%03d\n' "$1" "$((ms / 1000))" "$((ms % 1000))"
           }
 
-          # Phase 1: Overlap Docker pulls/builds with lint, shellcheck, and Linux binary compile
-          DOCKER_PREP_LOG=/tmp/docker_prep.log
-          : > "$DOCKER_PREP_LOG"
+          mkdir -p .build
+          rm -f /tmp/built_base /tmp/built_migrate /tmp/built_stubs
+
+          # Phase 1: Overlap Postgres/Redis startup + GHCR image prep with lint and Linux binary compile
+          DB_PREP_LOG=/tmp/db_prep.log
+          : > "$DB_PREP_LOG"
+          (
+            set -euo pipefail
+            t_db=$(date +%s%3N)
+            docker pull -q postgres:16-alpine &
+            p_pg=$!
+            docker pull -q redis:7-alpine &
+            p_rd=$!
+            fail=0
+            wait "$p_pg" || fail=1
+            wait "$p_rd" || fail=1
+            if [[ "$fail" -ne 0 ]]; then
+              exit "$fail"
+            fi
+            # Use base compose file only here so Compose does not validate .build/atbatwatch before go build finishes
+            docker compose -f docker-compose.acceptance.yml up -d --no-build postgres redis
+            emit_timing "build/db_prep" "$t_db"
+          ) >"$DB_PREP_LOG" 2>&1 &
+          DB_PREP_PID=$!
+
+          GHCR_PREP_LOG=/tmp/ghcr_prep.log
+          : > "$GHCR_PREP_LOG"
           (
             set -euo pipefail
             t_prep=$(date +%s%3N)
+            echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null 2>&1 || true
             pids=()
-            docker pull -q postgres:16-alpine &
-            pids+=($!)
-            docker pull -q redis:7-alpine &
-            pids+=($!)
 
             if [[ "$NEED_BUILD_BASE" == "true" ]]; then
-              docker build --pull --file docker/app.base.Dockerfile --tag "${BASE_IMAGE}:latest" . &
+              ( docker build --pull --file docker/app.base.Dockerfile --tag "${BASE_IMAGE}:latest" . && touch /tmp/built_base ) &
               pids+=($!)
             else
-              docker pull -q "${BASE_IMAGE}:latest" &
+              ( docker pull -q "${BASE_IMAGE}:latest" || ( docker build --pull --file docker/app.base.Dockerfile --tag "${BASE_IMAGE}:latest" . && touch /tmp/built_base ) ) &
               pids+=($!)
             fi
 
             if [[ "$NEED_BUILD_MIGRATE" == "true" ]]; then
-              docker build --pull --file docker/migrate.Dockerfile --tag "${MIGRATE_IMAGE}:latest" . &
+              ( docker build --pull --file docker/migrate.Dockerfile --tag "${MIGRATE_IMAGE}:latest" . && touch /tmp/built_migrate ) &
               pids+=($!)
             else
-              docker pull -q "${MIGRATE_IMAGE}:latest" &
+              ( docker pull -q "${MIGRATE_IMAGE}:latest" || ( docker build --pull --file docker/migrate.Dockerfile --tag "${MIGRATE_IMAGE}:latest" . && touch /tmp/built_migrate ) ) &
               pids+=($!)
             fi
 
             if [[ "$NEED_BUILD_STUBS" == "true" ]]; then
-              docker build --pull --file acceptance/Dockerfile --tag "${STUBS_IMAGE}:latest" . &
+              ( docker build --pull --file acceptance/Dockerfile --tag "${STUBS_IMAGE}:latest" . && touch /tmp/built_stubs ) &
               pids+=($!)
             else
-              docker pull -q "${STUBS_IMAGE}:latest" &
+              ( docker pull -q "${STUBS_IMAGE}:latest" || ( docker build --pull --file acceptance/Dockerfile --tag "${STUBS_IMAGE}:latest" . && touch /tmp/built_stubs ) ) &
               pids+=($!)
             fi
 
@@ -256,8 +278,8 @@ jobs:
             done
             emit_timing "build/docker_prep" "$t_prep"
             exit "$fail"
-          ) >"$DOCKER_PREP_LOG" 2>&1 &
-          DOCKER_PREP_PID=$!
+          ) >"$GHCR_PREP_LOG" 2>&1 &
+          GHCR_PREP_PID=$!
 
           t=$(date +%s%3N)
           uv sync --no-default-groups --group ci --no-install-project
@@ -272,37 +294,71 @@ jobs:
           shellcheck deploy/*.sh
           emit_timing "lint/shellcheck" "$t"
 
-          mkdir -p .build
           t=$(date +%s%3N)
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o .build/atbatwatch ./cmd/atbatwatch
           chmod 0755 .build/atbatwatch
           emit_timing "build/go" "$t"
 
-          t=$(date +%s%3N)
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
-          emit_timing "build/go_vet" "$t"
-
-          DOCKER_PREP_EXIT=0
-          wait "$DOCKER_PREP_PID" || DOCKER_PREP_EXIT=$?
+          DB_PREP_EXIT=0
+          wait "$DB_PREP_PID" || DB_PREP_EXIT=$?
+          GHCR_PREP_EXIT=0
+          wait "$GHCR_PREP_PID" || GHCR_PREP_EXIT=$?
           echo "::group::Docker image prep"
-          cat "$DOCKER_PREP_LOG"
+          cat "$DB_PREP_LOG"
+          cat "$GHCR_PREP_LOG"
           echo "::endgroup::"
-          if [[ "$DOCKER_PREP_EXIT" -ne 0 ]]; then
-            exit "$DOCKER_PREP_EXIT"
+          if [[ "$DB_PREP_EXIT" -ne 0 ]]; then
+            exit "$DB_PREP_EXIT"
+          fi
+          if [[ "$GHCR_PREP_EXIT" -ne 0 ]]; then
+            exit "$GHCR_PREP_EXIT"
           fi
 
-          # Phase 2: Build api directly (skips Compose Bake for migrate/stubs), then run acceptance + go test -race.
-          # Overlap on warm Go cache; run sequentially on cold cache to avoid CPU thrashing on the runner.
-          t=$(date +%s%3N)
-          docker build \
-            --target prebuilt-base \
-            --build-arg "APP_BASE_IMAGE=${BASE_IMAGE}:latest" \
-            --file docker/app.prebuilt.Dockerfile \
-            --tag atbatwatch-app:latest \
-            .build
-          emit_timing "build/api_image" "$t"
+          BUILT_BASE="false"
+          [[ -f /tmp/built_base ]] && BUILT_BASE="true"
+          BUILT_MIGRATE="false"
+          [[ -f /tmp/built_migrate ]] && BUILT_MIGRATE="true"
+          BUILT_STUBS="false"
+          [[ -f /tmp/built_stubs ]] && BUILT_STUBS="true"
+          {
+            echo "built_base=${BUILT_BASE}"
+            echo "built_migrate=${BUILT_MIGRATE}"
+            echo "built_stubs=${BUILT_STUBS}"
+          } >> "$GITHUB_OUTPUT"
+          rm -f /tmp/built_base /tmp/built_migrate /tmp/built_stubs
 
+          # Phase 2: Bind-mount .build/atbatwatch via CI override (no api image rebuild).
+          # Overlap go test -race + go vet (and :sha push on warm deploys) with acceptance tests.
+          COMPOSE_ARGS="-f docker-compose.acceptance.yml -f docker-compose.acceptance.ci.yml"
           if [[ "$GO_CACHE_HIT" == "true" ]]; then
+            CRANE_PUSH_PID=""
+            CRANE_PUSH_LOG=/tmp/crane_push.log
+            if [[ "$SHOULD_DEPLOY" == "true" && "$APP_CHANGED" == "true" && "$BUILT_BASE" != "true" ]]; then
+              : > "$CRANE_PUSH_LOG"
+              (
+                set -euo pipefail
+                t_push=$(date +%s%3N)
+                SHORT_SHA="${GITHUB_SHA::7}"
+                mkdir -p "$HOME/.local/bin"
+                if [[ ! -x "$HOME/.local/bin/crane" ]]; then
+                  curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
+                    | tar -xz -C "$HOME/.local/bin" crane
+                  chmod 0755 "$HOME/.local/bin/crane"
+                fi
+                "$HOME/.local/bin/crane" auth login ghcr.io -u "${GITHUB_ACTOR}" -p "${GH_TOKEN}" >/dev/null 2>&1
+                rm -rf .build-pkg
+                mkdir -p .build-pkg/usr/local/bin
+                ln -f .build/atbatwatch .build-pkg/usr/local/bin/atbatwatch
+                tar --owner=0 --group=0 -C .build-pkg -cf .build-pkg/layer.tar usr/local/bin/atbatwatch
+                "$HOME/.local/bin/crane" append \
+                  --base "${BASE_IMAGE}:latest" \
+                  --new_layer .build-pkg/layer.tar \
+                  --new_tag "${IMAGE}:sha-${SHORT_SHA}"
+                emit_timing "deploy/ghcr_sha_overlap" "$t_push"
+              ) >"$CRANE_PUSH_LOG" 2>&1 &
+              CRANE_PUSH_PID=$!
+            fi
+
             GO_TESTS_LOG=/tmp/go_tests.log
             : > "$GO_TESTS_LOG"
             (
@@ -310,6 +366,9 @@ jobs:
               t_go=$(date +%s%3N)
               go test -race -count=1 -vet=off ./...
               emit_timing "test/go_race" "$t_go"
+              t_vet=$(date +%s%3N)
+              CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
+              emit_timing "build/go_vet" "$t_vet"
             ) >"$GO_TESTS_LOG" 2>&1 &
             GO_TEST_PID=$!
 
@@ -318,7 +377,8 @@ jobs:
               t=$(date +%s%3N)
               MIGRATE_IMAGE="${MIGRATE_IMAGE}:latest" \
               STUBS_IMAGE="${STUBS_IMAGE}:latest" \
-                docker compose -f docker-compose.acceptance.yml up -d --no-build --wait
+              APP_BASE_IMAGE="${BASE_IMAGE}:latest" \
+                docker compose $COMPOSE_ARGS up -d --no-build --wait
               emit_timing "test/compose_up" "$t"
 
               t=$(date +%s%3N)
@@ -328,9 +388,20 @@ jobs:
 
             GO_TEST_EXIT=0
             wait "$GO_TEST_PID" || GO_TEST_EXIT=$?
-            echo "::group::Go test -race"
+            echo "::group::Go test -race & vet"
             cat "$GO_TESTS_LOG"
             echo "::endgroup::"
+
+            CRANE_PUSH_EXIT=0
+            if [[ -n "$CRANE_PUSH_PID" ]]; then
+              wait "$CRANE_PUSH_PID" || CRANE_PUSH_EXIT=$?
+              echo "::group::GHCR sha push"
+              cat "$CRANE_PUSH_LOG"
+              echo "::endgroup::"
+              if [[ "$CRANE_PUSH_EXIT" -eq 0 ]]; then
+                echo "sha_pushed=true" >> "$GITHUB_OUTPUT"
+              fi
+            fi
 
             if [[ "$FG_EXIT" -ne 0 ]]; then
               exit "$FG_EXIT"
@@ -338,21 +409,28 @@ jobs:
             if [[ "$GO_TEST_EXIT" -ne 0 ]]; then
               exit "$GO_TEST_EXIT"
             fi
+            if [[ "$CRANE_PUSH_EXIT" -ne 0 ]]; then
+              exit "$CRANE_PUSH_EXIT"
+            fi
           else
             t=$(date +%s%3N)
             MIGRATE_IMAGE="${MIGRATE_IMAGE}:latest" \
             STUBS_IMAGE="${STUBS_IMAGE}:latest" \
-              docker compose -f docker-compose.acceptance.yml up -d --no-build --wait
+            APP_BASE_IMAGE="${BASE_IMAGE}:latest" \
+              docker compose $COMPOSE_ARGS up -d --no-build --wait
             emit_timing "test/compose_up" "$t"
 
             t=$(date +%s%3N)
             uv run --no-project pytest acceptance/ -v --durations=5
             emit_timing "test/acceptance" "$t"
 
-            echo "::group::Go test -race"
+            echo "::group::Go test -race & vet"
             t=$(date +%s%3N)
             go test -race -count=1 -vet=off ./...
             emit_timing "test/go_race" "$t"
+            t_vet=$(date +%s%3N)
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
+            emit_timing "build/go_vet" "$t_vet"
             echo "::endgroup::"
           fi
 
@@ -401,29 +479,45 @@ jobs:
           exit "$fail"
 
       - name: Push images to GHCR
-        if: env.SHOULD_DEPLOY == 'true' && (steps.changes.outputs.app_changed == 'true' || steps.changes.outputs.need_build_base == 'true' || steps.changes.outputs.need_build_migrate == 'true' || steps.changes.outputs.need_build_stubs == 'true')
+        if: env.SHOULD_DEPLOY == 'true' && (steps.changes.outputs.app_changed == 'true' || steps.ci.outputs.built_base == 'true' || steps.ci.outputs.built_migrate == 'true' || steps.ci.outputs.built_stubs == 'true' || (github.event_name == 'schedule' && (steps.changes.outputs.need_build_base == 'true' || steps.changes.outputs.need_build_migrate == 'true' || steps.changes.outputs.need_build_stubs == 'true')))
         env:
+          GH_TOKEN: ${{ github.token }}
           APP_CHANGED: ${{ steps.changes.outputs.app_changed }}
-          NEED_BUILD_BASE: ${{ steps.changes.outputs.need_build_base }}
-          NEED_BUILD_MIGRATE: ${{ steps.changes.outputs.need_build_migrate }}
-          NEED_BUILD_STUBS: ${{ steps.changes.outputs.need_build_stubs }}
+          SHA_PUSHED: ${{ steps.ci.outputs.sha_pushed }}
+          BUILT_BASE: ${{ steps.ci.outputs.built_base || steps.changes.outputs.need_build_base }}
+          BUILT_MIGRATE: ${{ steps.ci.outputs.built_migrate || steps.changes.outputs.need_build_migrate }}
+          BUILT_STUBS: ${{ steps.ci.outputs.built_stubs || steps.changes.outputs.need_build_stubs }}
         run: |
           T_STEP=$(date +%s%3N)
           SHORT_SHA="${GITHUB_SHA::7}"
 
+          if [[ "$BUILT_BASE" == "true" || "$BUILT_MIGRATE" == "true" || "$BUILT_STUBS" == "true" ]]; then
+            echo "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null 2>&1 || true
+          fi
+
+          if [[ "$APP_CHANGED" == "true" ]]; then
+            mkdir -p "$HOME/.local/bin"
+            if [[ ! -x "$HOME/.local/bin/crane" ]]; then
+              curl -fsSL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
+                | tar -xz -C "$HOME/.local/bin" crane
+              chmod 0755 "$HOME/.local/bin/crane"
+            fi
+            "$HOME/.local/bin/crane" auth login ghcr.io -u "${GITHUB_ACTOR}" -p "${GH_TOKEN}" >/dev/null 2>&1
+          fi
+
           # Push helper images in parallel; base must be in GHCR before crane append runs
           push_pids=()
           base_pid=""
-          if [[ "$NEED_BUILD_BASE" == "true" ]]; then
+          if [[ "$BUILT_BASE" == "true" ]]; then
             docker push "${BASE_IMAGE}:latest" &
             base_pid=$!
             push_pids+=($base_pid)
           fi
-          if [[ "$NEED_BUILD_MIGRATE" == "true" ]]; then
+          if [[ "$BUILT_MIGRATE" == "true" ]]; then
             docker push "${MIGRATE_IMAGE}:latest" &
             push_pids+=($!)
           fi
-          if [[ "$NEED_BUILD_STUBS" == "true" ]]; then
+          if [[ "$BUILT_STUBS" == "true" ]]; then
             docker push "${STUBS_IMAGE}:latest" &
             push_pids+=($!)
           fi
@@ -433,15 +527,19 @@ jobs:
           fi
 
           if [[ "$APP_CHANGED" == "true" ]]; then
-            rm -rf .build-pkg
-            mkdir -p .build-pkg/usr/local/bin
-            ln -f .build/atbatwatch .build-pkg/usr/local/bin/atbatwatch
-            tar --owner=0 --group=0 -C .build-pkg -cf .build-pkg/layer.tar usr/local/bin/atbatwatch
-            crane append \
-              --base "${BASE_IMAGE}:latest" \
-              --new_layer .build-pkg/layer.tar \
-              --new_tag "${IMAGE}:latest"
-            crane tag "${IMAGE}:latest" "sha-${SHORT_SHA}"
+            if [[ "$SHA_PUSHED" == "true" && "$BUILT_BASE" != "true" ]]; then
+              "$HOME/.local/bin/crane" tag "${IMAGE}:sha-${SHORT_SHA}" latest
+            else
+              rm -rf .build-pkg
+              mkdir -p .build-pkg/usr/local/bin
+              ln -f .build/atbatwatch .build-pkg/usr/local/bin/atbatwatch
+              tar --owner=0 --group=0 -C .build-pkg -cf .build-pkg/layer.tar usr/local/bin/atbatwatch
+              "$HOME/.local/bin/crane" append \
+                --base "${BASE_IMAGE}:latest" \
+                --new_layer .build-pkg/layer.tar \
+                --new_tag "${IMAGE}:latest"
+              "$HOME/.local/bin/crane" tag "${IMAGE}:latest" "sha-${SHORT_SHA}"
+            fi
           fi
 
           fail=0

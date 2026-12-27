@@ -195,8 +195,8 @@ services:
       - ./fixtures:/fixtures:ro
       - ./fixtures/apns_test_key.p8:/apns_test_key.p8:ro
     depends_on:
-      api:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 

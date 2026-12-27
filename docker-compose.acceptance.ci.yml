@@ -1,0 +1,15 @@
+# CI override for docker-compose.acceptance.yml:
+# Bind-mounts the host-compiled static Linux binary directly into the prebuilt
+# runtime base image instead of running a separate `docker build` to COPY it.
+services:
+  api:
+    image: ${APP_BASE_IMAGE:-ghcr.io/preraku/atbatwatch-base:latest}
+    pull_policy: never
+    volumes:
+      - ./.build/atbatwatch:/usr/local/bin/atbatwatch:ro
+
+  worker:
+    image: ${APP_BASE_IMAGE:-ghcr.io/preraku/atbatwatch-base:latest}
+    pull_policy: never
+    volumes:
+      - ./.build/atbatwatch:/usr/local/bin/atbatwatch:ro

@@ -11,9 +11,12 @@ background loops) are invoked inside the running `worker` container via
 
 import os
 import platform
+import select
 import shlex
 import shutil
 import subprocess
+import threading
+import time
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -297,9 +300,194 @@ def webhook_capture(stack) -> Generator[WebhookCaptureClient, None, None]:
 # ---------------------------------------------------------------------------
 
 
+def _build_worker_cmd(
+    cmd: str,
+    *extra_args: str,
+    env: Optional[dict[str, str]] = None,
+) -> str:
+    """Build a safely quoted shell command invoking `atbatwatch` with optional env."""
+    parts: list[str] = []
+    if env:
+        parts.append("env")
+        for k, v in env.items():
+            assert "=" not in k, f"invalid env var name: {k!r}"
+            parts.append(shlex.quote(f"{k}={v}"))
+    parts.append("atbatwatch")
+    parts.append(shlex.quote(cmd))
+    parts.extend(shlex.quote(arg) for arg in extra_args)
+    return " ".join(parts)
+
+
+class _WorkerShell:
+    """Persistent `/bin/sh` session inside the `worker` container.
+
+    Amortizes `docker exec` startup across the entire acceptance suite while
+    preserving exact stdout/stderr separation and exit codes.
+    """
+
+    def __init__(self, container_id: str) -> None:
+        self._container_id = container_id
+        self._lock = threading.Lock()
+        self._proc = subprocess.Popen(
+            ["docker", "exec", "-i", container_id, "/bin/sh", "+m"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        assert self._proc.stdin is not None
+        assert self._proc.stdout is not None
+        self._proc.stdin.write(b"printf 'READY\\n'\n")
+        self._proc.stdin.flush()
+        while True:
+            line = self._proc.stdout.readline()
+            if not line:
+                raise RuntimeError("worker shell closed during startup handshake")
+            if line == b"READY\n":
+                break
+
+    @staticmethod
+    def _read_exact(stream, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = stream.read(n - len(buf))
+            if not chunk:
+                raise RuntimeError(
+                    f"worker shell closed unexpectedly ({len(buf)}/{n} bytes read)"
+                )
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_line_with_timeout(self, deadline: float) -> Optional[bytes]:
+        assert self._proc.stdout is not None
+        buf = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([self._proc.stdout], [], [], remaining)
+            if not ready:
+                return None
+            ch = self._proc.stdout.read(1)
+            if not ch:
+                raise RuntimeError("worker shell closed unexpectedly")
+            buf.extend(ch)
+            if ch == b"\n":
+                return bytes(buf)
+
+    def run(
+        self,
+        cmd: str,
+        *extra_args: str,
+        env: Optional[dict[str, str]] = None,
+    ) -> subprocess.CompletedProcess:
+        cmd_str = _build_worker_cmd(cmd, *extra_args, env=env)
+        tmp = f"/tmp/w_{uuid.uuid4().hex}"
+        script = (
+            f"{cmd_str} >{tmp}.out 2>{tmp}.err </dev/null; __rc=$?\n"
+            f"printf 'RESULT %d %d %d\\n' \"$__rc\" $(wc -c < {tmp}.out) $(wc -c < {tmp}.err)\n"
+            f"cat {tmp}.out {tmp}.err\n"
+            f"rm -f {tmp}.out {tmp}.err\n"
+        )
+        with self._lock:
+            assert self._proc.stdin is not None
+            assert self._proc.stdout is not None
+            self._proc.stdin.write(script.encode("utf-8"))
+            self._proc.stdin.flush()
+            header = self._proc.stdout.readline()
+            if not header.startswith(b"RESULT "):
+                raise RuntimeError(f"unexpected worker shell output: {header!r}")
+            parts = header.decode("ascii").strip().split()
+            if len(parts) != 4:
+                raise RuntimeError(f"malformed worker shell header: {header!r}")
+            rc, out_len, err_len = int(parts[1]), int(parts[2]), int(parts[3])
+            out_bytes = self._read_exact(self._proc.stdout, out_len)
+            err_bytes = self._read_exact(self._proc.stdout, err_len)
+        return subprocess.CompletedProcess(
+            args=["atbatwatch", cmd, *extra_args],
+            returncode=rc,
+            stdout=out_bytes.decode("utf-8", errors="replace"),
+            stderr=err_bytes.decode("utf-8", errors="replace"),
+        )
+
+    def start(self, cmd: str, env: Optional[dict[str, str]] = None) -> int:
+        cmd_str = _build_worker_cmd(cmd, env=env)
+        script = (
+            f"{cmd_str} >/dev/null 2>&1 </dev/null &\nprintf 'STARTED %d\\n' \"$!\"\n"
+        )
+        with self._lock:
+            assert self._proc.stdin is not None
+            assert self._proc.stdout is not None
+            self._proc.stdin.write(script.encode("utf-8"))
+            self._proc.stdin.flush()
+            line = self._proc.stdout.readline()
+            if not line.startswith(b"STARTED "):
+                raise RuntimeError(f"unexpected worker shell start output: {line!r}")
+            return int(line.decode("ascii").strip().split()[1])
+
+    def stop(self, pid: int, timeout: float = 5.0) -> None:
+        script = (
+            f"kill -TERM {pid} 2>/dev/null || true\n"
+            f"wait {pid} 2>/dev/null || true\n"
+            "printf 'STOPPED\\n'\n"
+        )
+        with self._lock:
+            assert self._proc.stdin is not None
+            self._proc.stdin.write(script.encode("utf-8"))
+            self._proc.stdin.flush()
+            deadline = time.monotonic() + timeout
+            while True:
+                line = self._read_line_with_timeout(deadline)
+                if line is None:
+                    subprocess.run(
+                        [
+                            "docker",
+                            "exec",
+                            self._container_id,
+                            "kill",
+                            "-KILL",
+                            str(pid),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    kill_deadline = time.monotonic() + 5.0
+                    while True:
+                        line = self._read_line_with_timeout(kill_deadline)
+                        if line is None or line == b"STOPPED\n":
+                            break
+                    break
+                if line == b"STOPPED\n":
+                    break
+
+    def close(self) -> None:
+        with self._lock:
+            if self._proc.stdin is not None and not self._proc.stdin.closed:
+                try:
+                    self._proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+                self._proc.wait()
+
+
+@pytest.fixture(scope="session")
+def worker_shell(worker_container) -> Generator[_WorkerShell, None, None]:
+    """Persistent shell inside `worker` for fast command execution."""
+    shell = _WorkerShell(worker_container)
+    try:
+        yield shell
+    finally:
+        shell.close()
+
+
 @pytest.fixture
-def run_worker(worker_container):
-    """Run an atbatwatch worker subcommand once via `docker exec` in the idle worker container.
+def run_worker(worker_shell):
+    """Run an atbatwatch worker subcommand once via the persistent worker shell.
 
     Usage::
 
@@ -315,23 +503,7 @@ def run_worker(worker_container):
         *extra_args: str,
         env: Optional[dict[str, str]] = None,
     ) -> subprocess.CompletedProcess:
-        env_args: list[str] = []
-        for k, v in (env or {}).items():
-            env_args += ["-e", f"{k}={v}"]
-        result = subprocess.run(
-            [
-                "docker",
-                "exec",
-                *env_args,
-                worker_container,
-                "atbatwatch",
-                cmd,
-                *extra_args,
-            ],
-            cwd=str(_PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-        )
+        result = worker_shell.run(cmd, *extra_args, env=env)
         if result.returncode != 0:
             raise RuntimeError(
                 f"`atbatwatch {cmd}` in {service} failed (exit {result.returncode}):\n"
@@ -343,67 +515,20 @@ def run_worker(worker_container):
 
 
 @pytest.fixture
-def start_worker(worker_container):
+def start_worker(worker_shell):
     """Context manager to run a long-lived worker command inside the worker container.
 
-    Starts the command via `docker exec`, reads its container PID so the caller
-    knows the process is live, and stops it cleanly with SIGTERM on exit.
+    Starts the command inside the persistent worker shell and stops it cleanly
+    with SIGTERM on exit.
     """
 
     @contextmanager
     def _start(cmd: str, env: Optional[dict[str, str]] = None):
-        env_args: list[str] = []
-        for k, v in (env or {}).items():
-            env_args += ["-e", f"{k}={v}"]
-        shell_cmd = f"echo $$; exec atbatwatch {shlex.quote(cmd)} >/dev/null 2>&1"
-        proc = subprocess.Popen(
-            [
-                "docker",
-                "exec",
-                *env_args,
-                worker_container,
-                "/bin/sh",
-                "-c",
-                shell_cmd,
-            ],
-            cwd=str(_PROJECT_ROOT),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        remote_pid = ""
+        pid = worker_shell.start(cmd, env=env)
         try:
-            assert proc.stdout is not None
-            remote_pid = proc.stdout.readline().strip()
-            proc.stdout.close()
-            yield proc
+            yield pid
         finally:
-            if remote_pid.isdigit():
-                subprocess.run(
-                    ["docker", "exec", worker_container, "kill", "-TERM", remote_pid],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if remote_pid.isdigit():
-                    subprocess.run(
-                        [
-                            "docker",
-                            "exec",
-                            worker_container,
-                            "kill",
-                            "-KILL",
-                            remote_pid,
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                    )
-                proc.kill()
-                proc.wait()
+            worker_shell.stop(pid)
 
     return _start
 
