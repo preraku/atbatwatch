@@ -39,16 +39,17 @@ jobs:
           cache: false
 
       - name: Cache Go modules and build cache (including -race)
-        uses: actions/cache@v4
+        id: go-cache
+        uses: actions/cache@v5
         with:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-race-v1-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
-          restore-keys: go-race-v1-${{ runner.os }}-
+          key: go-race-v2-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: go-race-v2-${{ runner.os }}-
 
       - name: Cache crane CLI
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.local/bin
           key: crane-${{ runner.os }}-${{ env.CRANE_VERSION }}
@@ -196,6 +197,7 @@ jobs:
       - name: Lint, Go test -race, build, and acceptance tests
         if: github.event_name != 'schedule'
         env:
+          GO_CACHE_HIT: ${{ steps.go-cache.outputs.cache-hit }}
           NEED_BUILD_BASE: ${{ steps.changes.outputs.need_build_base }}
           NEED_BUILD_MIGRATE: ${{ steps.changes.outputs.need_build_migrate }}
           NEED_BUILD_STUBS: ${{ steps.changes.outputs.need_build_stubs }}
@@ -247,13 +249,14 @@ jobs:
           ) >"$DOCKER_PREP_LOG" 2>&1 &
           DOCKER_PREP_PID=$!
 
-          uv sync --group ci --no-install-project
+          uv sync --no-default-groups --group ci --no-install-project
           uv run --no-project ruff check acceptance/
           uv run --no-project ruff format --check acceptance/
           shellcheck deploy/*.sh
           mkdir -p .build
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o .build/atbatwatch ./cmd/atbatwatch
           chmod 0755 .build/atbatwatch
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
 
           DOCKER_PREP_EXIT=0
           wait "$DOCKER_PREP_PID" || DOCKER_PREP_EXIT=$?
@@ -264,48 +267,52 @@ jobs:
             exit "$DOCKER_PREP_EXIT"
           fi
 
-          # Phase 2: Overlap go vet + go test -race -count=1 with 1-layer api build & acceptance suite
-          GO_TESTS_LOG=/tmp/go_tests.log
-          : > "$GO_TESTS_LOG"
-          (
-            set -euo pipefail
-            go vet ./...
-            go test -race -count=1 -vet=off ./...
-          ) >"$GO_TESTS_LOG" 2>&1 &
-          GO_TEST_PID=$!
+          # Phase 2: Build api directly (skips Compose Bake for migrate/stubs), then run acceptance + go test -race.
+          # Overlap on warm Go cache; run sequentially on cold cache to avoid CPU thrashing on the runner.
+          docker build \
+            --target prebuilt-base \
+            --build-arg "APP_BASE_IMAGE=${BASE_IMAGE}:latest" \
+            --file docker/app.prebuilt.Dockerfile \
+            --tag atbatwatch-app:latest \
+            .build
 
-          FG_EXIT=0
-          {
+          if [[ "$GO_CACHE_HIT" == "true" ]]; then
+            GO_TESTS_LOG=/tmp/go_tests.log
+            : > "$GO_TESTS_LOG"
+            go test -race -count=1 -vet=off ./... >"$GO_TESTS_LOG" 2>&1 &
+            GO_TEST_PID=$!
+
+            FG_EXIT=0
+            {
+              MIGRATE_IMAGE="${MIGRATE_IMAGE}:latest" \
+              STUBS_IMAGE="${STUBS_IMAGE}:latest" \
+                docker compose -f docker-compose.acceptance.yml up -d --no-build --wait
+
+              uv run --no-project pytest acceptance/ -v
+            } || FG_EXIT=$?
+
+            GO_TEST_EXIT=0
+            wait "$GO_TEST_PID" || GO_TEST_EXIT=$?
+            echo "::group::Go test -race"
+            cat "$GO_TESTS_LOG"
+            echo "::endgroup::"
+
+            if [[ "$FG_EXIT" -ne 0 ]]; then
+              exit "$FG_EXIT"
+            fi
+            if [[ "$GO_TEST_EXIT" -ne 0 ]]; then
+              exit "$GO_TEST_EXIT"
+            fi
+          else
             MIGRATE_IMAGE="${MIGRATE_IMAGE}:latest" \
             STUBS_IMAGE="${STUBS_IMAGE}:latest" \
-            APP_BUILD_CONTEXT=.build \
-            APP_DOCKERFILE=../docker/app.prebuilt.Dockerfile \
-            APP_BUILD_TARGET=prebuilt-base \
-            APP_BASE_IMAGE="${BASE_IMAGE}:latest" \
-              docker compose -f docker-compose.acceptance.yml build api
-
-            MIGRATE_IMAGE="${MIGRATE_IMAGE}:latest" \
-            STUBS_IMAGE="${STUBS_IMAGE}:latest" \
-            APP_BUILD_CONTEXT=.build \
-            APP_DOCKERFILE=../docker/app.prebuilt.Dockerfile \
-            APP_BUILD_TARGET=prebuilt-base \
-            APP_BASE_IMAGE="${BASE_IMAGE}:latest" \
               docker compose -f docker-compose.acceptance.yml up -d --no-build --wait
 
             uv run --no-project pytest acceptance/ -v
-          } || FG_EXIT=$?
 
-          GO_TEST_EXIT=0
-          wait "$GO_TEST_PID" || GO_TEST_EXIT=$?
-          echo "::group::Go vet & test -race"
-          cat "$GO_TESTS_LOG"
-          echo "::endgroup::"
-
-          if [[ "$FG_EXIT" -ne 0 ]]; then
-            exit "$FG_EXIT"
-          fi
-          if [[ "$GO_TEST_EXIT" -ne 0 ]]; then
-            exit "$GO_TEST_EXIT"
+            echo "::group::Go test -race"
+            go test -race -count=1 -vet=off ./...
+            echo "::endgroup::"
           fi
 
       - name: Go test, vet, build, and shellcheck (schedule)
@@ -321,11 +328,11 @@ jobs:
           pids+=($!)
 
           shellcheck deploy/*.sh
-          go vet ./...
-          go test -race -count=1 -vet=off ./...
           mkdir -p .build
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o .build/atbatwatch ./cmd/atbatwatch
           chmod 0755 .build/atbatwatch
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet -trimpath ./...
+          go test -race -count=1 -vet=off ./...
 
           fail=0
           for pid in "${pids[@]}"; do
