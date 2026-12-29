@@ -4,8 +4,12 @@ How the agent should verify frontend changes against the running local stack.
 
 ## 1. Ensure Colima is running
 
+Record whether Colima was already running before starting it so you only stop it
+at teardown if you started it for this task:
+
 ```bash
-docker info > /dev/null 2>&1 || colima start
+COLIMA_WAS_RUNNING=true
+docker info > /dev/null 2>&1 || { COLIMA_WAS_RUNNING=false; colima start; }
 ```
 
 ## 2. Ensure .env exists
@@ -16,25 +20,13 @@ docker info > /dev/null 2>&1 || colima start
 
 ## 3. Bring up Docker services
 
-```bash
-docker compose -f docker-compose.prod.yml up -d --build postgres redis migrate poller fanout delivery api
-```
-
-Wait for `migrate` to exit cleanly:
+Build once and start with `--wait` (`.dockerignore` excludes `frontend/` and
+BuildKit caches Go layers, so `--build` is fast on HTML/JS-only edits while
+always rebuilding deterministically after Go changes):
 
 ```bash
-for i in $(seq 1 12); do
-  status=$(docker compose -f docker-compose.prod.yml ps migrate --format json 2>/dev/null \
-           | python3 -c "import sys,json; print(json.load(sys.stdin)[0]['State'])" 2>/dev/null)
-  [ "$status" = "exited" ] && break
-  sleep 5
-done
-```
-
-Sanity-check the API:
-
-```bash
-curl -sf http://localhost:8000/docs > /dev/null && echo "API OK"
+docker compose -f docker-compose.prod.yml build api migrate
+docker compose -f docker-compose.prod.yml up -d --no-build --wait postgres redis migrate poller fanout delivery api
 ```
 
 ## 4. Start the frontend HTTP server
@@ -68,4 +60,5 @@ Test accounts created during a run persist in Postgres until `down -v`.
 ```bash
 docker compose -f docker-compose.prod.yml down      # keeps volumes
 docker compose -f docker-compose.prod.yml down -v   # full wipe
+[ "$COLIMA_WAS_RUNNING" = "false" ] && colima stop
 ```

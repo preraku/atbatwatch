@@ -94,9 +94,7 @@ services:
 
   webhook-capture:
     image: ${STUBS_IMAGE:-atbatwatch-stubs:latest}
-    build:
-      context: .
-      dockerfile: acceptance/Dockerfile
+    pull_policy: never
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
     command:

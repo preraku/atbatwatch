@@ -3,7 +3,7 @@
 ## Commands
 
 - Use `uv` not bare `python`/`python3` when running Python commands.
-- Use `colima` not `docker` when running Docker commands locally
+- Use `colima` not `docker` when running Docker commands locally. If Colima was not already running and you start it (`colima start`), run `colima stop` after tearing down containers so it doesn't sit idle draining battery.
 
 ```bash
 # Code quality verifications (run on host)
