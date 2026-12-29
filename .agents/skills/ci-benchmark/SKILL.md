@@ -49,7 +49,10 @@ Add `--json` for structured data, or pass explicit run IDs:
 
 Compare observed warm/cold medians and slowest-test lines against the current
 snapshot in [references/baselines.md](./references/baselines.md). Check runner
-regions before calling a shift a regression.
+regions before calling a shift a regression. Also watch for stale build caches:
+if `test/go_race` jumps sharply on a warm `cache-hit` run (e.g., `>8s` vs `~4–5s`
+baseline), check whether new Go packages/imports missed the immutable cache key
+or `CACHE_EPOCH` needs a bump.
 
 ## Mode 2: Active A/B Benchmarking
 

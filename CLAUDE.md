@@ -73,3 +73,7 @@ See `docs/testing_strategy.md` for the wire contracts the suite pins and `docs/t
 - `docs/scale_up_plan.md` — system design, data model, and scaling path to ~1M users
 - `docs/agent_frontend_testing.md` — how to verify frontend changes against the local stack
 - `.agents/skills/ci-benchmark/SKILL.md` — warm/cold CI benchmarking, phase-timing audits, and baselines
+
+## CI Caching
+
+- `.github/workflows/ci.yml` caches Go modules and `~/.cache/go-build` (including `-race` artifacts) keyed on `CACHE_EPOCH`, `go.mod`/`go.sum`, and the sorted list of `.go` file paths + imports. Normal code edits get an exact cache hit (`0s` upload); adding new Go packages/test files or imports rolls the cache forward automatically via `restore-keys` (one incremental save). Bump `CACHE_EPOCH` only when you need a full cache reset.

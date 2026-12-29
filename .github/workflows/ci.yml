@@ -23,6 +23,9 @@ jobs:
       contents: read
       packages: write
     env:
+      # Go -race cache keys on CACHE_EPOCH + go.mod/go.sum + Go file/import structure
+      # (auto-rolling via restore-keys when new packages/tests/imports are added, with
+      # 0s upload on normal code edits). Bump CACHE_EPOCH only for a full cache reset.
       CACHE_EPOCH: v3
       IMAGE: ghcr.io/preraku/atbatwatch
       BASE_IMAGE: ghcr.io/preraku/atbatwatch-base
@@ -174,6 +177,40 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      - name: Compute Go package/import structure hash
+        id: go-struct
+        if: steps.changes.outputs.run_backend == 'true'
+        run: |
+          HASH=$(python3 - <<'PY'
+          import hashlib, pathlib, re
+
+          import_block = re.compile(r'(?ms)^\s*import\s*\((.*?)\)')
+          import_single = re.compile(r'(?m)^\s*import\s+(?:[A-Za-z0-9_.]+\s+)?"([^"]+)"')
+          quoted = re.compile(r'"([^"]+)"')
+          decl_start = re.compile(r'^(?:func|type|var|const)\b')
+
+          h = hashlib.sha256()
+          for p in sorted(pathlib.Path(".").rglob("*.go")):
+              if any(part.startswith(".") for part in p.parts):
+                  continue
+              header_lines = []
+              for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                  if decl_start.match(line):
+                      break
+                  header_lines.append(line)
+              header = "\n".join(header_lines)
+              imports = set(import_single.findall(header))
+              for block in import_block.findall(header):
+                  for line in block.splitlines():
+                      code = line.split("//", 1)[0]
+                      imports.update(quoted.findall(code))
+              h.update(f"{p.as_posix()}:{','.join(sorted(imports))}\n".encode())
+          print(h.hexdigest()[:12])
+          PY
+          )
+          echo "hash=${HASH}" >> "$GITHUB_OUTPUT"
+          echo "Go package/import structure hash: ${HASH}"
+
       - name: Cache Go modules and build cache (including -race)
         id: go-cache
         if: steps.changes.outputs.run_backend == 'true'
@@ -182,8 +219,10 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
-          restore-keys: go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-
+          key: go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ steps.go-struct.outputs.hash }}
+          restore-keys: |
+            go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}-
+            go-race-${{ env.CACHE_EPOCH }}-${{ runner.os }}-
 
       - uses: astral-sh/setup-uv@v8.1.0
         if: github.event_name != 'schedule' && steps.changes.outputs.run_backend == 'true'
@@ -217,6 +256,14 @@ jobs:
 
           mkdir -p .build
           rm -f /tmp/built_base /tmp/built_migrate /tmp/built_stubs
+
+          # Treat both exact key hits and restore-keys prefix hits (non-empty go-build
+          # cache before Phase 1's `go build`) as warm for Phase 2 overlapping.
+          GO_CACHE_WARM="false"
+          if [[ "$GO_CACHE_HIT" == "true" ]] || [[ -d "$HOME/.cache/go-build" && -n "$(ls -A "$HOME/.cache/go-build" 2>/dev/null)" ]]; then
+            GO_CACHE_WARM="true"
+          fi
+          echo "Go build cache warm: ${GO_CACHE_WARM} (exact hit: ${GO_CACHE_HIT})"
 
           # Phase 1: Overlap Postgres/Redis startup + GHCR image prep with lint and Linux binary compile
           DB_PREP_LOG=/tmp/db_prep.log
@@ -332,7 +379,7 @@ jobs:
           # Phase 2: Bind-mount .build/atbatwatch via CI override (no api image rebuild).
           # Overlap go test -race + go vet (and :sha push on warm deploys) with acceptance tests.
           COMPOSE_ARGS="-f docker-compose.acceptance.yml -f docker-compose.acceptance.ci.yml"
-          if [[ "$GO_CACHE_HIT" == "true" ]]; then
+          if [[ "$GO_CACHE_WARM" == "true" ]]; then
             CRANE_PUSH_PID=""
             CRANE_PUSH_LOG=/tmp/crane_push.log
             if [[ "$SHOULD_DEPLOY" == "true" && "$APP_CHANGED" == "true" && "$BUILT_BASE" != "true" ]]; then
