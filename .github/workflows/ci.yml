@@ -23,7 +23,7 @@ jobs:
       contents: read
       packages: write
     env:
-      CACHE_EPOCH: v2
+      CACHE_EPOCH: v3
       IMAGE: ghcr.io/preraku/atbatwatch
       BASE_IMAGE: ghcr.io/preraku/atbatwatch-base
       MIGRATE_IMAGE: ghcr.io/preraku/atbatwatch-migrate

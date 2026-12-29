@@ -144,7 +144,7 @@ git -C "$REPO_ROOT" worktree add -b "$BENCH_BRANCH" "$WORKTREE_DIR" "$BASE_REF" 
 git -C "$WORKTREE_DIR" push -u origin "$BENCH_BRANCH" >/dev/null
 BRANCH_PUSHED="true"
 
-for i in $(seq 1 "$WARM"); do
+for ((i = 1; i <= WARM; i++)); do
   update_touch_file "warm-${i}"
   if [[ -n "$TOUCH_FILE" ]]; then
     git -C "$WORKTREE_DIR" commit -m "bench: warm trial ${i}" >/dev/null
@@ -155,7 +155,7 @@ for i in $(seq 1 "$WARM"); do
   wait_for_run "warm-${i}"
 done
 
-for c in $(seq 1 "$COLD"); do
+for ((c = 1; c <= COLD; c++)); do
   bump_cache_epoch "${COLD_PREFIX}-${c}"
   update_touch_file "cold-${c}"
   git -C "$WORKTREE_DIR" commit -m "bench: cold trial ${c}" >/dev/null
