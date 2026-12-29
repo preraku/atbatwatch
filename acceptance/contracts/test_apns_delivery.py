@@ -1,26 +1,107 @@
-"""APNs push delivery contract tests.
+"""APNs push delivery & dual-channel contract tests (real workers, Postgres, Redis).
 
-The delivery worker in the acceptance stack points APNS_BASE_URL at the
-webhook-capture stub, which records POSTs to /3/device/{token} and returns
-410 Unregistered for tokens starting with "gone".
+Uses class-scoped arrange fixtures so orthogonal per-user scenarios share a
+single pipeline pass while each requirement executes and reports as its own
+independent pytest test node:
+  - `TestAPNsSinglePassContracts`:
+      REQ-APNS-1..7 (app-only push, headers/expiration/collapse-id, idempotency,
+      dual-channel single log row, 410 Unregistered, 400 DeviceTokenNotForTopic,
+      403 ExpiredProviderToken inline retry)
+  - `TestAPNsDualChannelPartialFailure`:
+      REQ-APNS-8 (Discord 200 + APNs 503->200 retries only APNs)
+      REQ-APNS-9 (APNs 200 + Discord 500->200 retries only Discord)
 
 No atbatwatch imports.
 """
 
+import asyncio
+import time
 import uuid
+from dataclasses import dataclass
+
+import asyncpg
+import httpx
+import pytest
+import redis.asyncio as aioredis
+
+from acceptance.conftest import (
+    _WEBHOOK_CAPTURE_INTERNAL,
+    API_BASE_URL,
+    MLB_STUB_BASE_URL,
+    POSTGRES_DSN,
+    REDIS_URL,
+    WEBHOOK_CAPTURE_BASE_URL,
+    MlbStubClient,
+    WebhookCaptureClient,
+)
 
 _GAME_PK = 823475
 _SCHEDULE_PATH = "schedule/schedule_823475_live.json"
 _LIVE_FEED_PATH = "live_feed/in_progress_game_823475.json"
-
-# Known values from in_progress_game_823475.json
 _BATTER_ID = 669016
 _BATTER_NAME = "Brandon Marsh"
-
 _APNS_TOPIC = "com.prerak.upadhyaya.AtBatWatch"
 
 
-def _configure_stub(mlb_stub):
+async def _wait_until(coro_or_fn, *, timeout: float = 5.0, interval: float = 0.01):
+    deadline = time.monotonic() + timeout
+    while True:
+        res = coro_or_fn()
+        if asyncio.iscoroutine(res):
+            res = await res
+        if res:
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"condition not met within {timeout}s")
+        await asyncio.sleep(interval)
+
+
+async def _pending_count(redis_client) -> int:
+    info = await redis_client.xpending("events:deliveries", "delivery-group")
+    return int(info["pending"])
+
+
+async def _create_follower(
+    http,
+    db,
+    *,
+    device_token: str,
+    webhook_prefix: str | None = None,
+) -> tuple[int, str | None, str]:
+    """Create a user with an iOS device token (and optional Discord webhook)
+    following the active batter. Returns (user_id, webhook_id, device_token)."""
+    email = f"apns-{uuid.uuid4()}@example.com"
+    signup_body: dict = {"email": email, "password": "testpass123"}
+    webhook_id: str | None = None
+    if webhook_prefix is not None:
+        webhook_id = f"{webhook_prefix}{uuid.uuid4()}"
+        signup_body["discord_webhook"] = (
+            f"{_WEBHOOK_CAPTURE_INTERNAL}/hooks/{webhook_id}"
+        )
+
+    resp = await http.post("/auth/signup", json=signup_body)
+    assert resp.status_code == 201, resp.text
+    auth = {"Authorization": f"Bearer {resp.json()['token']}"}
+
+    tok_resp = await http.patch(
+        "/me/device-token",
+        json={"device_token": device_token, "platform": "ios"},
+        headers=auth,
+    )
+    assert tok_resp.status_code == 204, tok_resp.text
+
+    follow_resp = await http.post(
+        "/me/follows",
+        json={"player_id": _BATTER_ID, "full_name": _BATTER_NAME},
+        headers=auth,
+    )
+    assert follow_resp.status_code == 201, follow_resp.text
+
+    user_id = await db.fetchval("SELECT user_id FROM users WHERE email = $1", email)
+    return int(user_id), webhook_id, device_token
+
+
+def _configure_live_game(mlb_stub) -> None:
     mlb_stub.configure(
         schedule_path=_SCHEDULE_PATH,
         game_pk=_GAME_PK,
@@ -28,317 +109,430 @@ def _configure_stub(mlb_stub):
     )
 
 
-def _run_pipeline(run_worker):
-    run_worker("poller", "poll-once")
-    run_worker("fanout", "fanout-once")
-    run_worker("delivery", "delivery-once")
+def _run_worker_shell(worker_shell, cmd: str, *extra_args: str) -> None:
+    res = worker_shell.run(cmd, *extra_args)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"`atbatwatch {cmd}` failed (exit {res.returncode}):\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
 
 
-async def _signup(http, discord_webhook: str | None = None) -> tuple[str, dict]:
-    """Returns (email, auth headers)."""
-    email = f"apns-{uuid.uuid4()}@example.com"
-    payload: dict = {"email": email, "password": "pass"}
-    if discord_webhook:
-        payload["discord_webhook"] = discord_webhook
-    resp = await http.post("/auth/signup", json=payload)
-    assert resp.status_code == 201, f"signup failed: {resp.text}"
-    return email, {"Authorization": f"Bearer {resp.json()['token']}"}
+# ---------------------------------------------------------------------------
+# Class 1: Single-pass APNs outcomes & idempotency (REQ-APNS-1..7)
+# ---------------------------------------------------------------------------
 
 
-async def _register_and_follow(http, auth: dict, device_token: str):
-    resp = await http.patch(
-        "/me/device-token",
-        json={"device_token": device_token, "platform": "ios"},
-        headers=auth,
-    )
-    assert resp.status_code == 204
-    resp = await http.post(
-        "/me/follows",
-        json={"player_id": _BATTER_ID, "full_name": _BATTER_NAME},
-        headers=auth,
-    )
-    assert resp.status_code == 201
+@dataclass(frozen=True)
+class _APNsSinglePassSnapshot:
+    before_ts: int
+    app_caps_pass1: list[dict]
+    app_logs: list[dict]
+    dual_discord_pass1: list[dict]
+    dual_apns_pass1: list[dict]
+    dual_logs: list[dict]
+    gone_caps_pass1: list[dict]
+    gone_user: dict
+    gone_log_count: int
+    wrong_caps_pass1: list[dict]
+    wrong_user: dict
+    wrong_log_count: int
+    exp_caps_pass1: list[dict]
+    exp_logs: list[dict]
+    pending_pass1: int
+    counts_after_pass2: dict[str, int]
+    pending_pass2: int
 
 
-async def test_app_only_user_receives_apns_push(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker
-):
-    """A user with only a device token (no Discord webhook) gets an APNs push
-    with the notification text, correct topic, and a bearer-auth header."""
-    token = uuid.uuid4().hex + uuid.uuid4().hex  # 64 hex chars
-    email, auth = await _signup(http)
-    await _register_and_follow(http, auth, token)
-    _configure_stub(mlb_stub)
+async def _collect_apns_single_pass(worker_shell) -> _APNsSinglePassSnapshot:
+    mlb_stub = MlbStubClient(MLB_STUB_BASE_URL)
+    webhook_capture = WebhookCaptureClient(WEBHOOK_CAPTURE_BASE_URL)
+    db = await asyncpg.connect(POSTGRES_DSN)
+    redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
+    try:
+        mlb_stub.reset()
+        webhook_capture.reset()
 
-    _run_pipeline(run_worker)
+        async with httpx.AsyncClient(base_url=API_BASE_URL) as http:
+            app_uid, _, app_tok = await _create_follower(
+                http, db, device_token=f"ok{uuid.uuid4().hex}"
+            )
+            dual_uid, dual_wh, dual_tok = await _create_follower(
+                http, db, device_token=f"dual{uuid.uuid4().hex}", webhook_prefix="ok-"
+            )
+            gone_uid, _, gone_tok = await _create_follower(
+                http, db, device_token=f"gone{uuid.uuid4().hex}"
+            )
+            wrong_uid, _, wrong_tok = await _create_follower(
+                http, db, device_token=f"wrongtopic{uuid.uuid4().hex}"
+            )
+            exp_uid, _, exp_tok = await _create_follower(
+                http, db, device_token=f"expired{uuid.uuid4().hex}"
+            )
+        assert dual_wh is not None
 
-    captured = webhook_capture.get_captured(device_token=token)
-    assert len(captured) == 1
-    push = captured[0]
-    assert "AT BAT" in push["body"]["aps"]["alert"]["body"]
-    assert _BATTER_NAME in push["body"]["aps"]["alert"]["body"]
-    assert push["headers"]["apns-topic"] == _APNS_TOPIC
-    assert push["headers"]["apns-push-type"] == "alert"
-    assert push["headers"]["authorization"].startswith("bearer ")
+        _configure_live_game(mlb_stub)
+        before_ts = int(time.time())
 
-    # Delivery is recorded in the idempotency log.
-    row = await db.fetchrow(
-        """SELECT count(*) AS n FROM notification_log nl
-           JOIN users u ON u.user_id = nl.user_id WHERE u.email = $1""",
-        email,
-    )
-    assert row["n"] == 1
+        _run_worker_shell(worker_shell, "poll-once")
+        _run_worker_shell(worker_shell, "fanout-once")
+        _run_worker_shell(worker_shell, "delivery-once")
 
+        app_caps_pass1 = webhook_capture.get_captured(device_token=app_tok)
+        app_logs = [
+            dict(r)
+            for r in await db.fetch(
+                "SELECT status, discord_sent, apns_sent FROM notification_log WHERE user_id = $1",
+                app_uid,
+            )
+        ]
+        dual_discord_pass1 = webhook_capture.get_captured(webhook_id=dual_wh)
+        dual_apns_pass1 = webhook_capture.get_captured(device_token=dual_tok)
+        dual_logs = [
+            dict(r)
+            for r in await db.fetch(
+                "SELECT status, discord_sent, apns_sent FROM notification_log WHERE user_id = $1",
+                dual_uid,
+            )
+        ]
+        gone_caps_pass1 = webhook_capture.get_captured(device_token=gone_tok)
+        gone_user = dict(
+            await db.fetchrow(
+                "SELECT device_token, device_platform FROM users WHERE user_id = $1",
+                gone_uid,
+            )
+        )
+        gone_log_count = int(
+            await db.fetchval(
+                "SELECT COUNT(*) FROM notification_log WHERE user_id = $1", gone_uid
+            )
+        )
+        wrong_caps_pass1 = webhook_capture.get_captured(device_token=wrong_tok)
+        wrong_user = dict(
+            await db.fetchrow(
+                "SELECT device_token, device_platform FROM users WHERE user_id = $1",
+                wrong_uid,
+            )
+        )
+        wrong_log_count = int(
+            await db.fetchval(
+                "SELECT COUNT(*) FROM notification_log WHERE user_id = $1", wrong_uid
+            )
+        )
+        exp_caps_pass1 = webhook_capture.get_captured(device_token=exp_tok)
+        exp_logs = [
+            dict(r)
+            for r in await db.fetch(
+                "SELECT status, apns_sent FROM notification_log WHERE user_id = $1",
+                exp_uid,
+            )
+        ]
+        pending_pass1 = await _pending_count(redis_client)
 
-async def test_apns_delivery_is_idempotent(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker
-):
-    """A second pipeline run does not re-send the push."""
-    token = uuid.uuid4().hex + uuid.uuid4().hex
-    _, auth = await _signup(http)
-    await _register_and_follow(http, auth, token)
-    _configure_stub(mlb_stub)
+        # Second pipeline pass verifies idempotency and no retries on cleared tokens.
+        _run_worker_shell(worker_shell, "poll-once")
+        _run_worker_shell(worker_shell, "fanout-once")
+        _run_worker_shell(worker_shell, "delivery-once")
 
-    _run_pipeline(run_worker)
-    _run_pipeline(run_worker)
+        counts_after_pass2 = {
+            "app": len(webhook_capture.get_captured(device_token=app_tok)),
+            "dual_discord": len(webhook_capture.get_captured(webhook_id=dual_wh)),
+            "dual_apns": len(webhook_capture.get_captured(device_token=dual_tok)),
+            "gone": len(webhook_capture.get_captured(device_token=gone_tok)),
+            "wrong": len(webhook_capture.get_captured(device_token=wrong_tok)),
+            "exp": len(webhook_capture.get_captured(device_token=exp_tok)),
+        }
+        pending_pass2 = await _pending_count(redis_client)
 
-    assert len(webhook_capture.get_captured(device_token=token)) == 1
-
-
-async def test_dual_channel_user_gets_webhook_and_push_with_one_log_row(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker
-):
-    """A user with both a Discord webhook and a device token gets both
-    notifications but only one notification_log row."""
-    from acceptance.conftest import _WEBHOOK_CAPTURE_INTERNAL
-
-    webhook_id = str(uuid.uuid4())
-    token = uuid.uuid4().hex + uuid.uuid4().hex
-    email, auth = await _signup(
-        http, discord_webhook=f"{_WEBHOOK_CAPTURE_INTERNAL}/hooks/{webhook_id}"
-    )
-    await _register_and_follow(http, auth, token)
-    _configure_stub(mlb_stub)
-
-    _run_pipeline(run_worker)
-
-    assert len(webhook_capture.get_captured(webhook_id=webhook_id)) == 1
-    assert len(webhook_capture.get_captured(device_token=token)) == 1
-
-    row = await db.fetchrow(
-        """SELECT count(*) AS n FROM notification_log nl
-           JOIN users u ON u.user_id = nl.user_id WHERE u.email = $1""",
-        email,
-    )
-    assert row["n"] == 1
-
-
-async def test_unregistered_token_is_cleared_and_not_retried(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker
-):
-    """When APNs answers 410 Unregistered, the stored token is cleared and the
-    delivery is not retried forever."""
-    token = "gone" + uuid.uuid4().hex
-    email, auth = await _signup(http)
-    await _register_and_follow(http, auth, token)
-    _configure_stub(mlb_stub)
-
-    _run_pipeline(run_worker)
-
-    row = await db.fetchrow(
-        "SELECT device_token, device_platform FROM users WHERE email = $1", email
-    )
-    assert row["device_token"] is None
-    assert row["device_platform"] is None
-
-    # Message was ACKed despite the failure — a second run sends nothing.
-    run_worker("delivery", "delivery-once")
-    assert len(webhook_capture.get_captured(device_token=token)) == 1
-
-
-async def test_expired_provider_token_retries_immediately_within_single_delivery(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker
-):
-    """When APNs responds 403 ExpiredProviderToken, delivery invalidates the
-    cached JWT and retries once immediately in the same delivery pass."""
-    token = "expired-" + uuid.uuid4().hex
-    email, auth = await _signup(http)
-    await _register_and_follow(http, auth, token)
-    _configure_stub(mlb_stub)
-
-    _run_pipeline(run_worker)
-
-    captured = webhook_capture.get_captured(device_token=token)
-    assert len(captured) == 2
-    assert captured[0]["status"] == 403
-    assert captured[1]["status"] == 200
-
-    row = await db.fetchrow(
-        """SELECT count(*) AS n FROM notification_log nl
-           JOIN users u ON u.user_id = nl.user_id
-           WHERE u.email = $1 AND nl.status = 'sent'""",
-        email,
-    )
-    assert row["n"] == 1
-
-    pending = await redis_client.xpending("events:deliveries", "delivery-group")
-    assert pending["pending"] == 0
-
-
-async def test_device_token_not_for_topic_is_cleared_and_not_retried(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker
-):
-    """When APNs returns 400 DeviceTokenNotForTopic, the token is cleared from
-    Postgres and the delivery is ACKed instead of retrying forever."""
-    token = "wrongtopic-" + uuid.uuid4().hex
-    email, auth = await _signup(http)
-    await _register_and_follow(http, auth, token)
-    _configure_stub(mlb_stub)
-
-    _run_pipeline(run_worker)
-
-    row = await db.fetchrow(
-        "SELECT device_token, device_platform FROM users WHERE email = $1", email
-    )
-    assert row["device_token"] is None
-    assert row["device_platform"] is None
-
-    pending = await redis_client.xpending("events:deliveries", "delivery-group")
-    assert pending["pending"] == 0
-
-    run_worker("delivery", "delivery-once")
-    assert len(webhook_capture.get_captured(device_token=token)) == 1
+        return _APNsSinglePassSnapshot(
+            before_ts=before_ts,
+            app_caps_pass1=app_caps_pass1,
+            app_logs=app_logs,
+            dual_discord_pass1=dual_discord_pass1,
+            dual_apns_pass1=dual_apns_pass1,
+            dual_logs=dual_logs,
+            gone_caps_pass1=gone_caps_pass1,
+            gone_user=gone_user,
+            gone_log_count=gone_log_count,
+            wrong_caps_pass1=wrong_caps_pass1,
+            wrong_user=wrong_user,
+            wrong_log_count=wrong_log_count,
+            exp_caps_pass1=exp_caps_pass1,
+            exp_logs=exp_logs,
+            pending_pass1=pending_pass1,
+            counts_after_pass2=counts_after_pass2,
+            pending_pass2=pending_pass2,
+        )
+    finally:
+        await db.execute(
+            "TRUNCATE users, players, follows, notification_log RESTART IDENTITY CASCADE"
+        )
+        await db.close()
+        await redis_client.flushdb()
+        await redis_client.aclose()
+        mlb_stub.reset()
+        webhook_capture.reset()
 
 
-async def test_apns_headers_include_expiration_and_collapse_id(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker
-):
-    """APNs pushes set a future apns-expiration and a per-game/player collapse ID."""
-    import time
-
-    token = uuid.uuid4().hex + uuid.uuid4().hex
-    _, auth = await _signup(http)
-    await _register_and_follow(http, auth, token)
-    _configure_stub(mlb_stub)
-
-    before = int(time.time())
-    _run_pipeline(run_worker)
-
-    captured = webhook_capture.get_captured(device_token=token)
-    assert len(captured) == 1
-    headers = captured[0]["headers"]
-    assert headers.get("apns-collapse-id") == f"{_GAME_PK}-{_BATTER_ID}"
-    exp = int(headers["apns-expiration"])
-    assert exp > before + 60, f"Expected future apns-expiration, got {exp} vs {before}"
+@pytest.fixture(scope="class")
+def apns_single_pass(stack, worker_shell) -> _APNsSinglePassSnapshot:
+    return asyncio.run(_collect_apns_single_pass(worker_shell))
 
 
-async def test_dual_channel_flaky_apns_retries_without_duplicating_discord(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker, start_worker
-):
-    """If Discord succeeds while APNs transiently returns 503, the retry sends
-    only APNs without duplicating the Discord notification."""
-    import time
+class TestAPNsSinglePassContracts:
+    """Independent per-requirement assertions backed by one shared APNs pass."""
 
-    from acceptance.conftest import _WEBHOOK_CAPTURE_INTERNAL
-
-    webhook_id = str(uuid.uuid4())
-    token = "flaky-" + uuid.uuid4().hex
-    email, auth = await _signup(
-        http, discord_webhook=f"{_WEBHOOK_CAPTURE_INTERNAL}/hooks/{webhook_id}"
-    )
-    await _register_and_follow(http, auth, token)
-    _configure_stub(mlb_stub)
-
-    run_worker("poller", "poll-once")
-    run_worker("fanout", "fanout-once")
-
-    with start_worker(
-        "run-delivery",
-        env={"PEL_MIN_IDLE_MS": "100", "PEL_RECLAIM_INTERVAL_MS": "100"},
+    def test_app_only_user_receives_apns_push(
+        self, apns_single_pass: _APNsSinglePassSnapshot
     ):
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            apns_calls = webhook_capture.get_captured(device_token=token)
-            if len(apns_calls) >= 2:
-                pending = await redis_client.xpending(
-                    "events:deliveries", "delivery-group"
-                )
-                if pending["pending"] == 0:
-                    break
-            time.sleep(0.03)
+        """REQ-APNS-1: App-only user gets APNs push with alert body, headers,
+        bearer JWT, and 1 notification_log row."""
+        s = apns_single_pass
+        assert len(s.app_caps_pass1) == 1
+        assert s.app_caps_pass1[0]["status"] == 200
+        body_text = s.app_caps_pass1[0]["body"]["aps"]["alert"]["body"]
+        assert "AT BAT" in body_text
+        assert _BATTER_NAME in body_text
 
-    discord_calls = webhook_capture.get_captured(webhook_id=webhook_id)
-    apns_calls = webhook_capture.get_captured(device_token=token)
-    assert len(discord_calls) == 1, (
-        f"Expected exactly 1 Discord webhook POST, got {len(discord_calls)}"
-    )
-    assert len(apns_calls) == 2
-    assert apns_calls[0]["status"] == 503
-    assert apns_calls[1]["status"] == 200
+        hdrs = s.app_caps_pass1[0]["headers"]
+        assert hdrs["apns-topic"] == _APNS_TOPIC
+        assert hdrs["apns-push-type"] == "alert"
+        auth_hdr = hdrs["authorization"]
+        assert auth_hdr.startswith("bearer ")
+        jwt_parts = auth_hdr.removeprefix("bearer ").split(".")
+        assert len(jwt_parts) == 3 and all(jwt_parts)
 
-    row = await db.fetchrow(
-        """SELECT status, discord_sent, apns_sent FROM notification_log nl
-           JOIN users u ON u.user_id = nl.user_id WHERE u.email = $1""",
-        email,
-    )
-    assert row["status"] == "sent"
-    assert row["discord_sent"] is True
-    assert row["apns_sent"] is True
+        assert len(s.app_logs) == 1
+        assert s.app_logs[0] == {
+            "status": "sent",
+            "discord_sent": False,
+            "apns_sent": True,
+        }
 
-    pending = await redis_client.xpending("events:deliveries", "delivery-group")
-    assert pending["pending"] == 0
-
-
-async def test_dual_channel_flaky_discord_retries_without_duplicating_apns(
-    mlb_stub, redis_client, webhook_capture, db, http, run_worker, start_worker
-):
-    """If APNs succeeds while Discord transiently returns 500, the retry sends
-    only Discord without duplicating the APNs push."""
-    import time
-
-    from acceptance.conftest import _WEBHOOK_CAPTURE_INTERNAL
-
-    webhook_id = f"flaky-{uuid.uuid4()}"
-    token = uuid.uuid4().hex + uuid.uuid4().hex
-    email, auth = await _signup(
-        http, discord_webhook=f"{_WEBHOOK_CAPTURE_INTERNAL}/hooks/{webhook_id}"
-    )
-    await _register_and_follow(http, auth, token)
-    _configure_stub(mlb_stub)
-
-    run_worker("poller", "poll-once")
-    run_worker("fanout", "fanout-once")
-
-    with start_worker(
-        "run-delivery",
-        env={"PEL_MIN_IDLE_MS": "100", "PEL_RECLAIM_INTERVAL_MS": "100"},
+    def test_apns_headers_include_expiration_and_collapse_id(
+        self, apns_single_pass: _APNsSinglePassSnapshot
     ):
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            discord_calls = webhook_capture.get_captured(webhook_id=webhook_id)
-            if len(discord_calls) >= 2:
-                pending = await redis_client.xpending(
-                    "events:deliveries", "delivery-group"
+        """REQ-APNS-2: APNs push sets per-game/player collapse-id and future expiration."""
+        s = apns_single_pass
+        assert len(s.app_caps_pass1) == 1
+        hdrs = s.app_caps_pass1[0]["headers"]
+        assert hdrs["apns-collapse-id"] == f"{_GAME_PK}-{_BATTER_ID}"
+        assert int(hdrs["apns-expiration"]) > s.before_ts + 60
+
+    def test_apns_delivery_is_idempotent(
+        self, apns_single_pass: _APNsSinglePassSnapshot
+    ):
+        """REQ-APNS-3: Second pipeline pass sends no duplicate APNs/Discord alerts."""
+        s = apns_single_pass
+        assert s.counts_after_pass2 == {
+            "app": 1,
+            "dual_discord": 1,
+            "dual_apns": 1,
+            "gone": 1,
+            "wrong": 1,
+            "exp": 2,
+        }
+        assert s.pending_pass2 == 0
+
+    def test_dual_channel_user_gets_both_with_one_log_row(
+        self, apns_single_pass: _APNsSinglePassSnapshot
+    ):
+        """REQ-APNS-4: Dual-channel user receives 1 Discord + 1 APNs with 1 log row."""
+        s = apns_single_pass
+        assert len(s.dual_discord_pass1) == 1
+        assert s.dual_discord_pass1[0]["status"] == 200
+        assert _BATTER_NAME in s.dual_discord_pass1[0]["body"]["embeds"][0]["title"]
+        assert len(s.dual_apns_pass1) == 1
+        assert s.dual_apns_pass1[0]["status"] == 200
+        assert _BATTER_NAME in s.dual_apns_pass1[0]["body"]["aps"]["alert"]["body"]
+
+        assert len(s.dual_logs) == 1
+        assert s.dual_logs[0] == {
+            "status": "sent",
+            "discord_sent": True,
+            "apns_sent": True,
+        }
+
+    def test_unregistered_410_clears_token_and_acks(
+        self, apns_single_pass: _APNsSinglePassSnapshot
+    ):
+        """REQ-APNS-5: 410 Unregistered clears token/platform, ACKs, never retries."""
+        s = apns_single_pass
+        assert [c["status"] for c in s.gone_caps_pass1] == [410]
+        assert s.gone_user == {"device_token": None, "device_platform": None}
+        assert s.gone_log_count == 0
+        assert s.pending_pass1 == 0
+        assert s.counts_after_pass2["gone"] == 1
+
+    def test_wrong_topic_400_clears_token_and_acks(
+        self, apns_single_pass: _APNsSinglePassSnapshot
+    ):
+        """REQ-APNS-6: 400 DeviceTokenNotForTopic clears token/platform, ACKs, never retries."""
+        s = apns_single_pass
+        assert [c["status"] for c in s.wrong_caps_pass1] == [400]
+        assert s.wrong_user == {"device_token": None, "device_platform": None}
+        assert s.wrong_log_count == 0
+        assert s.pending_pass1 == 0
+        assert s.counts_after_pass2["wrong"] == 1
+
+    def test_expired_provider_token_403_retries_inline(
+        self, apns_single_pass: _APNsSinglePassSnapshot
+    ):
+        """REQ-APNS-7: 403 ExpiredProviderToken retries immediately within same pass."""
+        s = apns_single_pass
+        assert [c["status"] for c in s.exp_caps_pass1] == [403, 200]
+        assert s.exp_logs == [{"status": "sent", "apns_sent": True}]
+        assert s.pending_pass1 == 0
+
+
+# ---------------------------------------------------------------------------
+# Class 2: Dual-channel partial failure PEL reclaim (REQ-APNS-8 & REQ-APNS-9)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _DualChannelPartialSnapshot:
+    a_partial_row: dict
+    b_partial_row: dict
+    pending_after_pass1: int
+    a_discord_final: list[dict]
+    a_apns_final: list[dict]
+    a_logs_final: list[dict]
+    b_apns_final: list[dict]
+    b_discord_final: list[dict]
+    b_logs_final: list[dict]
+    pending_final: int
+
+
+async def _collect_dual_channel_partial(worker_shell) -> _DualChannelPartialSnapshot:
+    mlb_stub = MlbStubClient(MLB_STUB_BASE_URL)
+    webhook_capture = WebhookCaptureClient(WEBHOOK_CAPTURE_BASE_URL)
+    db = await asyncpg.connect(POSTGRES_DSN)
+    redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
+    try:
+        mlb_stub.reset()
+        webhook_capture.reset()
+
+        async with httpx.AsyncClient(base_url=API_BASE_URL) as http:
+            uid_a, wh_a, tok_a = await _create_follower(
+                http, db, device_token=f"flaky{uuid.uuid4().hex}", webhook_prefix="ok-"
+            )
+            uid_b, wh_b, tok_b = await _create_follower(
+                http, db, device_token=f"ok{uuid.uuid4().hex}", webhook_prefix="flaky-"
+            )
+        assert wh_a is not None and wh_b is not None
+
+        _configure_live_game(mlb_stub)
+        _run_worker_shell(worker_shell, "poll-once")
+        _run_worker_shell(worker_shell, "fanout-once")
+        _run_worker_shell(worker_shell, "delivery-once")
+
+        a_partial_row = dict(
+            await db.fetchrow(
+                "SELECT status, discord_sent, apns_sent FROM notification_log WHERE user_id = $1",
+                uid_a,
+            )
+        )
+        b_partial_row = dict(
+            await db.fetchrow(
+                "SELECT status, discord_sent, apns_sent FROM notification_log WHERE user_id = $1",
+                uid_b,
+            )
+        )
+        pending_after_pass1 = await _pending_count(redis_client)
+
+        pid = worker_shell.start(
+            "run-delivery",
+            env={"PEL_MIN_IDLE_MS": "30", "PEL_RECLAIM_INTERVAL_MS": "30"},
+        )
+        try:
+
+            async def _reclaimed_and_acked() -> bool:
+                return (
+                    len(webhook_capture.get_captured(device_token=tok_a)) >= 2
+                    and len(webhook_capture.get_captured(webhook_id=wh_b)) >= 2
+                    and await _pending_count(redis_client) == 0
                 )
-                if pending["pending"] == 0:
-                    break
-            time.sleep(0.03)
 
-    discord_calls = webhook_capture.get_captured(webhook_id=webhook_id)
-    apns_calls = webhook_capture.get_captured(device_token=token)
-    assert len(apns_calls) == 1, f"Expected exactly 1 APNs push, got {len(apns_calls)}"
-    assert len(discord_calls) == 2
-    assert discord_calls[0]["status"] == 500
-    assert discord_calls[1]["status"] == 200
+            await _wait_until(_reclaimed_and_acked)
+        finally:
+            worker_shell.stop(pid)
 
-    row = await db.fetchrow(
-        """SELECT status, discord_sent, apns_sent FROM notification_log nl
-           JOIN users u ON u.user_id = nl.user_id WHERE u.email = $1""",
-        email,
-    )
-    assert row["status"] == "sent"
-    assert row["discord_sent"] is True
-    assert row["apns_sent"] is True
+        return _DualChannelPartialSnapshot(
+            a_partial_row=a_partial_row,
+            b_partial_row=b_partial_row,
+            pending_after_pass1=pending_after_pass1,
+            a_discord_final=webhook_capture.get_captured(webhook_id=wh_a),
+            a_apns_final=webhook_capture.get_captured(device_token=tok_a),
+            a_logs_final=[
+                dict(r)
+                for r in await db.fetch(
+                    "SELECT status, discord_sent, apns_sent FROM notification_log WHERE user_id = $1",
+                    uid_a,
+                )
+            ],
+            b_apns_final=webhook_capture.get_captured(device_token=tok_b),
+            b_discord_final=webhook_capture.get_captured(webhook_id=wh_b),
+            b_logs_final=[
+                dict(r)
+                for r in await db.fetch(
+                    "SELECT status, discord_sent, apns_sent FROM notification_log WHERE user_id = $1",
+                    uid_b,
+                )
+            ],
+            pending_final=await _pending_count(redis_client),
+        )
+    finally:
+        await db.execute(
+            "TRUNCATE users, players, follows, notification_log RESTART IDENTITY CASCADE"
+        )
+        await db.close()
+        await redis_client.flushdb()
+        await redis_client.aclose()
+        mlb_stub.reset()
+        webhook_capture.reset()
 
-    pending = await redis_client.xpending("events:deliveries", "delivery-group")
-    assert pending["pending"] == 0
+
+@pytest.fixture(scope="class")
+def dual_channel_partial(stack, worker_shell) -> _DualChannelPartialSnapshot:
+    return asyncio.run(_collect_dual_channel_partial(worker_shell))
+
+
+class TestAPNsDualChannelPartialFailure:
+    """Independent assertions for both partial-failure retry directions."""
+
+    def test_flaky_apns_retries_without_duplicating_discord(
+        self, dual_channel_partial: _DualChannelPartialSnapshot
+    ):
+        """REQ-APNS-8: Discord 200 + APNs 503 persists partial state and retries only APNs."""
+        s = dual_channel_partial
+        assert s.a_partial_row == {
+            "status": "partial",
+            "discord_sent": True,
+            "apns_sent": False,
+        }
+        assert s.pending_after_pass1 == 2
+        assert [c["status"] for c in s.a_discord_final] == [200]
+        assert [c["status"] for c in s.a_apns_final] == [503, 200]
+        assert s.a_logs_final == [
+            {"status": "sent", "discord_sent": True, "apns_sent": True}
+        ]
+        assert s.pending_final == 0
+
+    def test_flaky_discord_retries_without_duplicating_apns(
+        self, dual_channel_partial: _DualChannelPartialSnapshot
+    ):
+        """REQ-APNS-9: APNs 200 + Discord 500 persists partial state and retries only Discord."""
+        s = dual_channel_partial
+        assert s.b_partial_row == {
+            "status": "partial",
+            "discord_sent": False,
+            "apns_sent": True,
+        }
+        assert s.pending_after_pass1 == 2
+        assert [c["status"] for c in s.b_apns_final] == [200]
+        assert [c["status"] for c in s.b_discord_final] == [500, 200]
+        assert s.b_logs_final == [
+            {"status": "sent", "discord_sent": True, "apns_sent": True}
+        ]
+        assert s.pending_final == 0

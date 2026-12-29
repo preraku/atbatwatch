@@ -15,6 +15,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	goredis "github.com/redis/go-redis/v9"
+
+	"github.com/preraku/atbatwatch/internal/testredis"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -688,7 +690,7 @@ func TestPollInterval(t *testing.T) {
 			t.Fatalf("got %v, want 50ms", got)
 		}
 	})
-		t.Run("invalid values fall back", func(t *testing.T) {
+	t.Run("invalid values fall back", func(t *testing.T) {
 		t.Setenv("POLL_INTERVAL_MS", "-5")
 		t.Setenv("POLL_INTERVAL_SECONDS", "0")
 		if got := pollInterval(); got != 10*time.Second {
@@ -697,53 +699,762 @@ func TestPollInterval(t *testing.T) {
 	})
 }
 
+// ---------------------------------------------------------------------------
+// Shared in-memory RESP2 fake Redis helpers for poller unit tests
+// ---------------------------------------------------------------------------
+
+type fakeRedisStore struct {
+	srv *testredis.Server
+}
+
+func (s *fakeRedisStore) transitions() []map[string]string {
+	return s.srv.StreamEntries(transitionsStream)
+}
+
+func newFakeRedis(t *testing.T) (*goredis.Client, *fakeRedisStore) {
+	t.Helper()
+	rdb, srv := testredis.New(t)
+	return rdb, &fakeRedisStore{srv: srv}
+}
+
+func newFailingRedis(t *testing.T) *goredis.Client {
+	t.Helper()
+	rdb, srv := testredis.New(t)
+	srv.FailCommand("HGETALL", "injected redis failure")
+	return rdb
+}
+
+const liveSchedule823475 = `{
+	"dates": [{
+		"games": [{
+			"gamePk": 823475,
+			"gameDate": "2026-04-19T23:20:00Z",
+			"status": {"abstractGameState": "Live", "detailedState": "In Progress"},
+			"teams": {
+				"home": {"team": {"id": 143, "name": "Philadelphia Phillies"}},
+				"away": {"team": {"id": 144, "name": "Atlanta Braves"}}
+			}
+		}]
+	}]
+}`
+
+// ---------------------------------------------------------------------------
+// Area 2: Redis failure resilience (REQ-POLL-ERR-1)
+// ---------------------------------------------------------------------------
+
 func TestPollIterationKeepsTimecodeWhenRedisFails(t *testing.T) {
-	srv := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	t.Run("initial live feed preserves empty timecode and feed", func(t *testing.T) {
+		srv := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/schedule":
+				_, _ = w.Write([]byte(liveSchedule823475))
+			case "/api/v1.1/game/823475/feed/live":
+				_, _ = w.Write([]byte(`{
+					"metaData": {"timeStamp": "ts_new"},
+					"gameData": {"status": {"detailedState": "In Progress"}},
+					"liveData": {"linescore": {
+						"currentInning": 6, "isTopInning": false, "outs": 0,
+						"offense": {
+							"batter": {"id": 669016, "fullName": "Brandon Marsh"},
+							"onDeck": {"id": 664761, "fullName": "Alec Bohm"}
+						}
+					}}
+				}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+
+		rdb := newFailingRedis(t)
+		timecodes := map[int]string{}
+		gameFeeds := map[int]*liveFeedResponse{}
+
+		beforeErrs := counterValue(t, "poll_errors_total", "type", "process_game")
+		_, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil)
+		if err != nil {
+			t.Fatalf("expected nil iteration error on per-game Redis failure, got %v", err)
+		}
+		if !hasLive {
+			t.Fatal("expected hasLive=true")
+		}
+		if _, ok := timecodes[823475]; ok {
+			t.Fatalf("timecodes[823475] must not be set on Redis failure, got %q", timecodes[823475])
+		}
+		if _, ok := gameFeeds[823475]; ok {
+			t.Fatalf("gameFeeds[823475] must not be updated on Redis failure, got %+v", gameFeeds[823475])
+		}
+		afterErrs := counterValue(t, "poll_errors_total", "type", "process_game")
+		if afterErrs != beforeErrs+1 {
+			t.Fatalf("expected poll_errors_total[process_game] to increment from %v to %v, got %v",
+				beforeErrs, beforeErrs+1, afterErrs)
+		}
+	})
+
+	t.Run("diffPatch preserves prior timecode and cached feed on Redis failure", func(t *testing.T) {
+		srv := newTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/schedule":
+				_, _ = w.Write([]byte(liveSchedule823475))
+			case "/api/v1.1/game/823475/feed/live/diffPatch":
+				_, _ = w.Write([]byte(`[{"diff": [
+					{"op": "replace", "path": "/metaData/timeStamp", "value": "ts_new"},
+					{"op": "replace", "path": "/liveData/linescore/offense/batter/id", "value": 664761},
+					{"op": "replace", "path": "/liveData/linescore/offense/batter/fullName", "value": "Alec Bohm"}
+				]}]`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+
+		rdb := newFailingRedis(t)
+		origFeed := &liveFeedResponse{}
+		origFeed.MetaData.TimeStamp = "ts_old"
+		origFeed.GameData.Status.DetailedState = "In Progress"
+		origFeed.LiveData.Linescore.Offense.Batter = &liveFeedPlayer{ID: 669016, FullName: "Brandon Marsh"}
+		timecodes := map[int]string{823475: "ts_old"}
+		gameFeeds := map[int]*liveFeedResponse{823475: origFeed}
+
+		_, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil)
+		if err != nil {
+			t.Fatalf("expected nil iteration error, got %v", err)
+		}
+		if !hasLive {
+			t.Fatal("expected hasLive=true")
+		}
+		if got := timecodes[823475]; got != "ts_old" {
+			t.Fatalf("timecodes[823475] = %q, want ts_old", got)
+		}
+		if gameFeeds[823475] != origFeed || gameFeeds[823475].LiveData.Linescore.Offense.Batter.ID != 669016 {
+			t.Fatalf("gameFeeds[823475] was unexpectedly modified: %+v", gameFeeds[823475])
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Area 3: Schedule-aware adaptive polling rate (REQ-RATE-1..4)
+// ---------------------------------------------------------------------------
+
+func TestAdaptiveSleep(t *testing.T) {
+	const normal = 10 * time.Second
+
+	t.Run("idle day / no nextStart sleeps maxSleep (2h)", func(t *testing.T) {
+		got := adaptiveSleep(nil, false, normal)
+		if got != maxSleep {
+			t.Fatalf("adaptiveSleep(nil, false) = %v, want %v", got, maxSleep)
+		}
+	})
+
+	t.Run("future game 60m away sleeps until 15m before start (~45m)", func(t *testing.T) {
+		start := time.Now().Add(60 * time.Minute)
+		got := adaptiveSleep(&start, false, normal)
+		want := 45 * time.Minute
+		if got < want-2*time.Second || got > want+2*time.Second {
+			t.Fatalf("adaptiveSleep(+60m, false) = %v, want ~%v", got, want)
+		}
+	})
+
+	t.Run("far future game caps sleep at maxSleep (2h)", func(t *testing.T) {
+		start := time.Now().Add(5 * time.Hour)
+		got := adaptiveSleep(&start, false, normal)
+		if got != maxSleep {
+			t.Fatalf("adaptiveSleep(+5h, false) = %v, want %v", got, maxSleep)
+		}
+	})
+
+	t.Run("imminent game within 30m uses normalInterval", func(t *testing.T) {
+		for _, offset := range []time.Duration{29 * time.Minute, 10 * time.Minute, 0, -10 * time.Minute} {
+			start := time.Now().Add(offset)
+			if got := adaptiveSleep(&start, false, normal); got != normal {
+				t.Fatalf("adaptiveSleep(%v, false) = %v, want %v", offset, got, normal)
+			}
+		}
+	})
+
+	t.Run("live game always uses normalInterval regardless of nextStart", func(t *testing.T) {
+		far := time.Now().Add(5 * time.Hour)
+		if got := adaptiveSleep(nil, true, normal); got != normal {
+			t.Fatalf("adaptiveSleep(nil, true) = %v, want %v", got, normal)
+		}
+		if got := adaptiveSleep(&far, true, normal); got != normal {
+			t.Fatalf("adaptiveSleep(+5h, true) = %v, want %v", got, normal)
+		}
+	})
+}
+
+func TestFirstFutureStart(t *testing.T) {
+	now := time.Date(2026, 6, 15, 19, 0, 0, 0, time.UTC)
+
+	t.Run("terminal games only returns nil", func(t *testing.T) {
+		games := []GameInfo{
+			{Status: "Final", DetailedStatus: "Final", GameTime: now.Add(1 * time.Hour)},
+			{Status: "Final", DetailedStatus: "Game Over", GameTime: now.Add(2 * time.Hour)},
+			{Status: "Preview", DetailedStatus: "Postponed - Rain", GameTime: now.Add(30 * time.Minute)},
+			{Status: "Preview", DetailedStatus: "Cancelled", GameTime: now.Add(20 * time.Minute)},
+			{Status: "Preview", DetailedStatus: "Suspended: Rain", GameTime: now.Add(10 * time.Minute)},
+		}
+		if got := firstFutureStart(games, now); got != nil {
+			t.Fatalf("expected nil for terminal-only games, got %v", *got)
+		}
+	})
+
+	t.Run("returns soonest future non-terminal game", func(t *testing.T) {
+		t1 := now.Add(90 * time.Minute)
+		t2 := now.Add(60 * time.Minute)
+		games := []GameInfo{
+			{Status: "Final", DetailedStatus: "Final", GameTime: now.Add(15 * time.Minute)},
+			{Status: "Preview", DetailedStatus: "Scheduled", GameTime: t1},
+			{Status: "Preview", DetailedStatus: "Pre-Game", GameTime: t2},
+		}
+		got := firstFutureStart(games, now)
+		if got == nil || !got.Equal(t2) {
+			t.Fatalf("expected %v, got %v", t2, got)
+		}
+	})
+
+	t.Run("past-scheduled Delayed Start or Preview within 6h clamps to now", func(t *testing.T) {
+		for _, detailed := range []string{"Delayed Start", "Delayed Start: Rain", "Scheduled", "Pre-Game", "Warmup"} {
+			games := []GameInfo{
+				{Status: "Preview", DetailedStatus: detailed, GameTime: now.Add(-10 * time.Minute)},
+			}
+			got := firstFutureStart(games, now)
+			if got == nil || !got.Equal(now) {
+				t.Fatalf("detailedState=%q: expected clamp to %v, got %v", detailed, now, got)
+			}
+		}
+	})
+
+	t.Run("past-scheduled non-terminal game older than 6h is ignored", func(t *testing.T) {
+		games := []GameInfo{
+			{Status: "Preview", DetailedStatus: "Delayed Start", GameTime: now.Add(-7 * time.Hour)},
+		}
+		if got := firstFutureStart(games, now); got != nil {
+			t.Fatalf("expected nil for stale past game, got %v", *got)
+		}
+	})
+}
+
+func TestPollIterationScheduleToAdaptiveSleep(t *testing.T) {
+	const normal = 10 * time.Second
+
+	makeSched := func(abstract, detailed string, gameTime time.Time) string {
+		return fmt.Sprintf(`{"dates":[{"games":[{
+			"gamePk": 823475,
+			"gameDate": %q,
+			"status": {"abstractGameState": %q, "detailedState": %q},
+			"teams": {
+				"home": {"team": {"id": 143, "name": "Philadelphia Phillies"}},
+				"away": {"team": {"id": 144, "name": "Atlanta Braves"}}
+			}
+		}]}]}`, gameTime.UTC().Format(time.RFC3339), abstract, detailed)
+	}
+
+	t.Run("terminal games enter 2h sleep", func(t *testing.T) {
+		sched := makeSched("Final", "Final", time.Now().Add(-3*time.Hour))
+		srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(sched))
+		})
+		nextStart, hasLive, err := pollIteration(context.Background(), srv.URL, nil, map[int]string{})
+		if err != nil || hasLive || nextStart != nil {
+			t.Fatalf("got nextStart=%v hasLive=%v err=%v", nextStart, hasLive, err)
+		}
+		if got := adaptiveSleep(nextStart, hasLive, normal); got != maxSleep {
+			t.Fatalf("sleep = %v, want %v", got, maxSleep)
+		}
+	})
+
+	t.Run("future game 60m away sleeps ~45m", func(t *testing.T) {
+		sched := makeSched("Preview", "Scheduled", time.Now().Add(60*time.Minute))
+		srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(sched))
+		})
+		nextStart, hasLive, err := pollIteration(context.Background(), srv.URL, nil, map[int]string{})
+		if err != nil || hasLive || nextStart == nil {
+			t.Fatalf("got nextStart=%v hasLive=%v err=%v", nextStart, hasLive, err)
+		}
+		got := adaptiveSleep(nextStart, hasLive, normal)
+		if got < 44*time.Minute || got > 46*time.Minute {
+			t.Fatalf("sleep = %v, want ~45m", got)
+		}
+	})
+
+	t.Run("Delayed Start 10m past scheduled keeps normalInterval", func(t *testing.T) {
+		sched := makeSched("Preview", "Delayed Start", time.Now().Add(-10*time.Minute))
+		srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(sched))
+		})
+		nextStart, hasLive, err := pollIteration(context.Background(), srv.URL, nil, map[int]string{})
+		if err != nil || hasLive || nextStart == nil {
+			t.Fatalf("got nextStart=%v hasLive=%v err=%v", nextStart, hasLive, err)
+		}
+		if got := adaptiveSleep(nextStart, hasLive, normal); got != normal {
+			t.Fatalf("sleep = %v, want %v", got, normal)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Area 4: Poller diffPatch, schedule cache & recovery (REQ-POLL-1..7)
+// ---------------------------------------------------------------------------
+
+func TestPollIterationOffenseFallbackAdvancesTimecode(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		liveFeedCalls  int
+		seenTimecodes  []string
+		diffPatchStep  int
+	)
+
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/schedule":
+			_, _ = w.Write([]byte(liveSchedule823475))
+		case "/api/v1.1/game/823475/feed/live":
+			mu.Lock()
+			liveFeedCalls++
+			call := liveFeedCalls
+			mu.Unlock()
+			if call == 1 {
+				_, _ = w.Write([]byte(`{
+					"metaData": {"timeStamp": "T1"},
+					"gameData": {"status": {"detailedState": "In Progress"}},
+					"liveData": {"linescore": {
+						"currentInning": 6, "isTopInning": false, "outs": 0,
+						"offense": {
+							"batter": {"id": 669016, "fullName": "Brandon Marsh"},
+							"onDeck": {"id": 664761, "fullName": "Alec Bohm"}
+						}
+					}}
+				}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{
-				"dates": [{
-					"games": [{
-						"gamePk": 333,
-						"status": {"abstractGameState": "Live"},
-						"teams": {"home": {"team": {"id": 1, "name": "H"}}, "away": {"team": {"id": 2, "name": "A"}}}
-					}]
-				}]
-			}`))
-		case "/api/v1.1/game/333/feed/live":
-			_, _ = w.Write([]byte(`{
-				"metaData": {"timeStamp": "ts_new"},
+				"metaData": {"timeStamp": "T2"},
 				"gameData": {"status": {"detailedState": "In Progress"}},
-				"liveData": {"linescore": {"currentInning": 1, "isTopInning": true, "outs": 0, "offense": {"batter": {"id": 999, "fullName": "Test Batter"}}}}
+				"liveData": {"linescore": {
+					"currentInning": 6, "isTopInning": false, "outs": 1,
+					"offense": {
+						"batter": {"id": 664761, "fullName": "Alec Bohm"},
+						"onDeck": {"id": 547180, "fullName": "Bryce Harper"}
+					}
+				}}
+			}`))
+		case "/api/v1.1/game/823475/feed/live/diffPatch":
+			mu.Lock()
+			seenTimecodes = append(seenTimecodes, r.URL.Query().Get("startTimecode"))
+			diffPatchStep++
+			step := diffPatchStep
+			mu.Unlock()
+			if step == 1 {
+				// Offense batter ID replaced without fullName or timeStamp -> forces fallback /feed/live.
+				_, _ = w.Write([]byte(`[{"diff": [
+					{"op": "replace", "path": "/liveData/linescore/offense/batter/id", "value": 664761}
+				]}]`))
+				return
+			}
+			// Non-offense patch must NOT trigger a 3rd /feed/live fetch.
+			_, _ = w.Write([]byte(`[{"diff": [
+				{"op": "replace", "path": "/metaData/timeStamp", "value": "T3"}
+			]}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	rdb, store := newFakeRedis(t)
+	timecodes := map[int]string{}
+	gameFeeds := map[int]*liveFeedResponse{}
+
+	for i := 0; i < 3; i++ {
+		if _, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil); err != nil || !hasLive {
+			t.Fatalf("iteration %d failed: hasLive=%v err=%v", i+1, hasLive, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if liveFeedCalls != 2 {
+		t.Fatalf("live_feed calls = %d, want 2 (initial T1 + fallback T2)", liveFeedCalls)
+	}
+	if len(seenTimecodes) != 2 || seenTimecodes[0] != "T1" || seenTimecodes[1] != "T2" {
+		t.Fatalf("diffPatch startTimecodes = %v, want [T1 T2]", seenTimecodes)
+	}
+	if timecodes[823475] != "T3" {
+		t.Fatalf("final timecode = %q, want T3", timecodes[823475])
+	}
+	if got := len(store.transitions()); got != 4 {
+		t.Fatalf("transitions count = %d, want 4", got)
+	}
+}
+
+func TestPollIterationRecoversFromSchedule503(t *testing.T) {
+	var attempts atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/schedule":
+			if attempts.Add(1) <= 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"message":"outage"}`))
+				return
+			}
+			_, _ = w.Write([]byte(liveSchedule823475))
+		case "/api/v1.1/game/823475/feed/live":
+			_, _ = w.Write([]byte(`{
+				"metaData": {"timeStamp": "T1"},
+				"gameData": {"status": {"detailedState": "In Progress"}},
+				"liveData": {"linescore": {
+					"currentInning": 6, "isTopInning": false, "outs": 0,
+					"offense": {
+						"batter": {"id": 669016, "fullName": "Brandon Marsh"},
+						"onDeck": {"id": 664761, "fullName": "Alec Bohm"}
+					}
+				}}
 			}`))
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer srv.Close()
-
-	// Unreachable Redis triggers a transient processGame error.
-	badRDB := goredis.NewClient(&goredis.Options{
-		Addr:        "127.0.0.1:1",
-		DialTimeout: 50 * time.Millisecond,
-		MaxRetries:  0,
 	})
-	defer badRDB.Close()
 
-	timecodes := make(map[int]string)
-	gameFeeds := make(map[int]*liveFeedResponse)
-	_, hasLive, err := pollIterationWithState(context.Background(), srv.URL, badRDB, timecodes, gameFeeds, nil)
-	if err != nil {
-		t.Fatalf("unexpected iteration error: %v", err)
+	rdb, store := newFakeRedis(t)
+	timecodes := map[int]string{}
+	gameFeeds := map[int]*liveFeedResponse{}
+
+	for i := 1; i <= 2; i++ {
+		_, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil)
+		if err == nil {
+			t.Fatalf("attempt %d: expected 503 error, got nil", i)
+		}
+		if hasLive {
+			t.Fatalf("attempt %d: expected hasLive=false on error", i)
+		}
 	}
-	if !hasLive {
-		t.Fatal("expected hasLive=true")
+
+	_, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil)
+	if err != nil || !hasLive {
+		t.Fatalf("recovery attempt failed: hasLive=%v err=%v", hasLive, err)
 	}
-	if _, exists := timecodes[333]; exists {
-		t.Fatalf("timecode should not advance when processGame fails, got %q", timecodes[333])
+
+	transitions := store.transitions()
+	if len(transitions) != 2 {
+		t.Fatalf("got %d transitions after recovery, want 2", len(transitions))
 	}
-	if _, exists := gameFeeds[333]; exists {
-		t.Fatal("gameFeeds should not update when processGame fails")
+	states := map[string]bool{transitions[0]["state"]: true, transitions[1]["state"]: true}
+	if !states["at_bat"] || !states["on_deck"] {
+		t.Fatalf("expected at_bat and on_deck transitions, got %+v", transitions)
+	}
+}
+
+func TestPollIterationWarmupToInProgressEmitsLeadoffAndOnDeck(t *testing.T) {
+	var (
+		liveFeedCalls atomic.Int32
+		diffStep      atomic.Int32
+	)
+
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/schedule":
+			_, _ = w.Write([]byte(liveSchedule823475))
+		case "/api/v1.1/game/823475/feed/live":
+			liveFeedCalls.Add(1)
+			_, _ = w.Write([]byte(`{
+				"metaData": {"timeStamp": "T1"},
+				"gameData": {"status": {"detailedState": "Warmup"}},
+				"liveData": {"linescore": {
+					"currentInning": 1, "isTopInning": true, "outs": 0,
+					"offense": {
+						"batter": {"id": 669016, "fullName": "Brandon Marsh"},
+						"onDeck": {"id": 664761, "fullName": "Alec Bohm"}
+					}
+				}}
+			}`))
+		case "/api/v1.1/game/823475/feed/live/diffPatch":
+			if diffStep.Add(1) == 1 {
+				// Status flips Warmup -> In Progress without touching offense.
+				_, _ = w.Write([]byte(`[{"diff": [
+					{"op": "replace", "path": "/gameData/status/detailedState", "value": "In Progress"},
+					{"op": "replace", "path": "/metaData/timeStamp", "value": "T2"}
+				]}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"diff": [
+				{"op": "replace", "path": "/metaData/timeStamp", "value": "T3"}
+			]}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	rdb, store := newFakeRedis(t)
+	timecodes := map[int]string{}
+	gameFeeds := map[int]*liveFeedResponse{}
+
+	// Iteration 1: Warmup -> 0 transitions emitted.
+	if _, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil); err != nil || !hasLive {
+		t.Fatalf("warmup poll failed: hasLive=%v err=%v", hasLive, err)
+	}
+	if got := len(store.transitions()); got != 0 {
+		t.Fatalf("expected 0 transitions during Warmup, got %d", got)
+	}
+
+	// Iteration 2: diffPatch flips Warmup -> In Progress -> emits leadoff batter + on-deck hitter without refetching /feed/live.
+	if _, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil); err != nil || !hasLive {
+		t.Fatalf("in-progress poll failed: hasLive=%v err=%v", hasLive, err)
+	}
+	// Iteration 3: noop patch -> no duplicate transitions.
+	if _, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil); err != nil || !hasLive {
+		t.Fatalf("noop poll failed: hasLive=%v err=%v", hasLive, err)
+	}
+
+	if got := liveFeedCalls.Load(); got != 1 {
+		t.Fatalf("live_feed calls = %d, want 1", got)
+	}
+	transitions := store.transitions()
+	if len(transitions) != 2 {
+		t.Fatalf("got %d transitions, want 2: %+v", len(transitions), transitions)
+	}
+	if transitions[0]["state"] != "at_bat" || transitions[0]["player_name"] != "Brandon Marsh" {
+		t.Fatalf("unexpected transition[0]: %+v", transitions[0])
+	}
+	if transitions[1]["state"] != "on_deck" || transitions[1]["player_name"] != "Alec Bohm" {
+		t.Fatalf("unexpected transition[1]: %+v", transitions[1])
+	}
+}
+
+func TestPollIterationInMemoryDiffPatchAdvancesPlateAppearance(t *testing.T) {
+	var (
+		liveFeedCalls atomic.Int32
+		diffStep      atomic.Int32
+	)
+
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/schedule":
+			_, _ = w.Write([]byte(liveSchedule823475))
+		case "/api/v1.1/game/823475/feed/live":
+			liveFeedCalls.Add(1)
+			_, _ = w.Write([]byte(`{
+				"metaData": {"timeStamp": "T1"},
+				"gameData": {"status": {"detailedState": "In Progress"}},
+				"liveData": {"linescore": {
+					"currentInning": 6, "isTopInning": false, "outs": 0,
+					"offense": {
+						"batter": {"id": 669016, "fullName": "Brandon Marsh"},
+						"onDeck": {"id": 664761, "fullName": "Alec Bohm"}
+					}
+				}}
+			}`))
+		case "/api/v1.1/game/823475/feed/live/diffPatch":
+			if diffStep.Add(1) == 1 {
+				_, _ = w.Write([]byte(`[{"diff": [
+					{"op": "replace", "path": "/metaData/timeStamp", "value": "T2"},
+					{"op": "replace", "path": "/liveData/linescore/outs", "value": 1},
+					{"op": "replace", "path": "/liveData/linescore/offense/batter/id", "value": 664761},
+					{"op": "replace", "path": "/liveData/linescore/offense/batter/fullName", "value": "Alec Bohm"},
+					{"op": "replace", "path": "/liveData/linescore/offense/onDeck/id", "value": 547180},
+					{"op": "replace", "path": "/liveData/linescore/offense/onDeck/fullName", "value": "Bryce Harper"}
+				]}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"diff": [
+				{"op": "replace", "path": "/metaData/timeStamp", "value": "T3"}
+			]}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	rdb, store := newFakeRedis(t)
+	timecodes := map[int]string{}
+	gameFeeds := map[int]*liveFeedResponse{}
+
+	for i := 0; i < 3; i++ {
+		if _, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil); err != nil || !hasLive {
+			t.Fatalf("iteration %d failed: hasLive=%v err=%v", i+1, hasLive, err)
+		}
+	}
+
+	if got := liveFeedCalls.Load(); got != 1 {
+		t.Fatalf("live_feed calls = %d, want 1 (pure in-memory diffPatch)", got)
+	}
+	transitions := store.transitions()
+	if len(transitions) != 4 {
+		t.Fatalf("got %d transitions, want 4: %+v", len(transitions), transitions)
+	}
+
+	want := []struct {
+		playerID   string
+		playerName string
+		state      string
+		outs       string
+	}{
+		{"669016", "Brandon Marsh", "at_bat", "0"},
+		{"664761", "Alec Bohm", "on_deck", "0"},
+		{"664761", "Alec Bohm", "at_bat", "1"},
+		{"547180", "Bryce Harper", "on_deck", "1"},
+	}
+	for i, w := range want {
+		tr := transitions[i]
+		if tr["player_id"] != w.playerID || tr["player_name"] != w.playerName || tr["state"] != w.state || tr["outs"] != w.outs {
+			t.Fatalf("transition[%d] = %+v, want %+v", i, tr, w)
+		}
+	}
+}
+
+func TestPollIterationScheduleCacheReusesLiveSchedule(t *testing.T) {
+	t.Run("scheduleCacheTTL env precedence", func(t *testing.T) {
+		t.Setenv("SCHEDULE_CACHE_MS", "")
+		t.Setenv("POLL_INTERVAL_MS", "")
+		if got := scheduleCacheTTL(); got != defaultScheduleCache {
+			t.Fatalf("default TTL = %v, want %v", got, defaultScheduleCache)
+		}
+		t.Setenv("POLL_INTERVAL_MS", "25")
+		if got := scheduleCacheTTL(); got != 0 {
+			t.Fatalf("fast-interval default TTL = %v, want 0", got)
+		}
+		t.Setenv("SCHEDULE_CACHE_MS", "5000")
+		if got := scheduleCacheTTL(); got != 5*time.Second {
+			t.Fatalf("explicit SCHEDULE_CACHE_MS TTL = %v, want 5s", got)
+		}
+	})
+
+	var (
+		scheduleCalls  atomic.Int32
+		liveFeedCalls  atomic.Int32
+		diffPatchCalls atomic.Int32
+	)
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/schedule":
+			scheduleCalls.Add(1)
+			_, _ = w.Write([]byte(liveSchedule823475))
+		case "/api/v1.1/game/823475/feed/live":
+			liveFeedCalls.Add(1)
+			_, _ = w.Write([]byte(`{
+				"metaData": {"timeStamp": "T1"},
+				"gameData": {"status": {"detailedState": "In Progress"}},
+				"liveData": {"linescore": {
+					"currentInning": 6, "isTopInning": false, "outs": 0,
+					"offense": {
+						"batter": {"id": 669016, "fullName": "Brandon Marsh"},
+						"onDeck": {"id": 664761, "fullName": "Alec Bohm"}
+					}
+				}}
+			}`))
+		case "/api/v1.1/game/823475/feed/live/diffPatch":
+			n := diffPatchCalls.Add(1)
+			if n == 5 {
+				// Terminal status invalidates the schedule cache.
+				_, _ = w.Write([]byte(`[{"diff": [
+					{"op": "replace", "path": "/gameData/status/detailedState", "value": "Final"},
+					{"op": "replace", "path": "/metaData/timeStamp", "value": "T_final"}
+				]}]`))
+				return
+			}
+			_, _ = w.Write([]byte(fmt.Sprintf(`[{"diff": [
+				{"op": "replace", "path": "/metaData/timeStamp", "value": "T%d"}
+			]}]`, n+1)))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	rdb, _ := newFakeRedis(t)
+	timecodes := map[int]string{}
+	gameFeeds := map[int]*liveFeedResponse{}
+	schedCache := &scheduleCache{ttl: 60 * time.Second}
+
+	// 1 initial live_feed + 4 diffPatch polls -> only 1 schedule call.
+	for i := 0; i < 5; i++ {
+		if _, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, schedCache); err != nil || !hasLive {
+			t.Fatalf("iteration %d failed: hasLive=%v err=%v", i+1, hasLive, err)
+		}
+	}
+	if scheduleCalls.Load() != 1 || liveFeedCalls.Load() != 1 || diffPatchCalls.Load() != 4 {
+		t.Fatalf("counts = schedule:%d live:%d diff:%d, want 1/1/4",
+			scheduleCalls.Load(), liveFeedCalls.Load(), diffPatchCalls.Load())
+	}
+
+	// Iteration 6 receives Final via diffPatch -> invalidates scheduleCache; iteration 7 re-fetches schedule.
+	if _, _, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, schedCache); err != nil {
+		t.Fatalf("iteration 6 failed: %v", err)
+	}
+	if _, _, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, schedCache); err != nil {
+		t.Fatalf("iteration 7 failed: %v", err)
+	}
+	if scheduleCalls.Load() != 2 {
+		t.Fatalf("expected schedule re-fetch after Final invalidated cache; scheduleCalls=%d", scheduleCalls.Load())
+	}
+}
+
+func TestPollIterationBaserunnerOffenseOpsDoNotRefetchOrEmit(t *testing.T) {
+	var (
+		liveFeedCalls atomic.Int32
+		diffStep      atomic.Int32
+	)
+
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/schedule":
+			_, _ = w.Write([]byte(liveSchedule823475))
+		case "/api/v1.1/game/823475/feed/live":
+			liveFeedCalls.Add(1)
+			_, _ = w.Write([]byte(`{
+				"metaData": {"timeStamp": "T1"},
+				"gameData": {"status": {"detailedState": "In Progress"}},
+				"liveData": {"linescore": {
+					"currentInning": 6, "isTopInning": false, "outs": 0,
+					"offense": {
+						"batter": {"id": 669016, "fullName": "Brandon Marsh"},
+						"onDeck": {"id": 664761, "fullName": "Alec Bohm"}
+					}
+				}}
+			}`))
+		case "/api/v1.1/game/823475/feed/live/diffPatch":
+			switch diffStep.Add(1) {
+			case 1:
+				_, _ = w.Write([]byte(`[{"diff": [
+					{"op": "add", "path": "/liveData/linescore/offense/first", "value": {"id": 656941, "fullName": "Kyle Schwarber"}},
+					{"op": "replace", "path": "/metaData/timeStamp", "value": "T2"}
+				]}]`))
+			default:
+				_, _ = w.Write([]byte(`[{"diff": [
+					{"op": "remove", "path": "/liveData/linescore/offense/first"},
+					{"op": "add", "path": "/liveData/linescore/offense/second", "value": {"id": 656941, "fullName": "Kyle Schwarber"}},
+					{"op": "replace", "path": "/metaData/timeStamp", "value": "T3"}
+				]}]`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	rdb, store := newFakeRedis(t)
+	timecodes := map[int]string{}
+	gameFeeds := map[int]*liveFeedResponse{}
+
+	for i := 0; i < 3; i++ {
+		if _, hasLive, err := pollIterationWithState(context.Background(), srv.URL, rdb, timecodes, gameFeeds, nil); err != nil || !hasLive {
+			t.Fatalf("iteration %d failed: hasLive=%v err=%v", i+1, hasLive, err)
+		}
+	}
+
+	if got := liveFeedCalls.Load(); got != 1 {
+		t.Fatalf("live_feed calls = %d, want 1 (baserunner ops must not trigger refetch)", got)
+	}
+	if got := len(store.transitions()); got != 2 {
+		t.Fatalf("transitions count = %d, want 2 (no spurious transitions from baserunner ops)", got)
+	}
+	if timecodes[823475] != "T3" {
+		t.Fatalf("timecode = %q, want T3", timecodes[823475])
 	}
 }

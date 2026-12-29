@@ -238,37 +238,6 @@ func TestDashboardNoUnsafeInnerHTML(t *testing.T) {
 	}
 }
 
-func TestVerifyPassword(t *testing.T) {
-	hash, err := hashPassword("correct-horse-battery-staple")
-	if err != nil {
-		t.Fatalf("hashPassword: %v", err)
-	}
-	if !verifyPassword("correct-horse-battery-staple", hash) {
-		t.Fatal("expected valid password to verify")
-	}
-	if verifyPassword("wrong-password", hash) {
-		t.Fatal("expected wrong password to fail verification")
-	}
-
-	// Absurd/invalid parameters must be rejected without allocating huge memory.
-	badHashes := []string{
-		"",
-		"not-a-hash",
-		"$argon2id$v=19$m=999999999,t=2,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-		"$argon2id$v=19$m=262145,t=2,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-		"$argon2id$v=19$m=0,t=2,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-		"$argon2id$v=19$m=65536,t=0,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-		"$argon2id$v=19$m=65536,t=11,p=4$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-		"$argon2id$v=19$m=65536,t=2,p=0$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-		"$argon2id$v=19$m=65536,t=2,p=256$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-	}
-	for _, bh := range badHashes {
-		if verifyPassword("pw", bh) {
-			t.Fatalf("expected invalid hash %q to be rejected", bh)
-		}
-	}
-}
-
 func TestDecodeJSONBodyLimit(t *testing.T) {
 	oversized := `{"email":"` + strings.Repeat("a", 70<<10) + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/auth/signup", strings.NewReader(oversized))
@@ -313,5 +282,121 @@ func TestCORSMiddlewareVaryOrigin(t *testing.T) {
 	}
 	if got := rec.Header().Get("Vary"); got != "Origin" {
 		t.Fatalf("expected Vary: Origin, got %q", got)
+	}
+}
+
+func TestArgon2ProductionDefaults(t *testing.T) {
+	if defaultArgon2Memory != 65536 {
+		t.Fatalf("defaultArgon2Memory = %d, want 65536", defaultArgon2Memory)
+	}
+	if defaultArgon2Iters != 2 {
+		t.Fatalf("defaultArgon2Iters = %d, want 2", defaultArgon2Iters)
+	}
+	if defaultArgon2Thread != 4 {
+		t.Fatalf("defaultArgon2Thread = %d, want 4", defaultArgon2Thread)
+	}
+	if argon2Memory != defaultArgon2Memory || argon2Iters != defaultArgon2Iters || argon2Threads != defaultArgon2Thread {
+		t.Fatalf("package defaults mutated: memory=%d iters=%d threads=%d",
+			argon2Memory, argon2Iters, argon2Threads)
+	}
+}
+
+func useFastArgon2Params(t *testing.T) {
+	t.Helper()
+	origMem, origIters, origThreads := argon2Memory, argon2Iters, argon2Threads
+	argon2Memory = 64
+	argon2Iters = 1
+	argon2Threads = 1
+	t.Cleanup(func() {
+		argon2Memory = origMem
+		argon2Iters = origIters
+		argon2Threads = origThreads
+	})
+}
+
+func TestHashAndVerifyPassword(t *testing.T) {
+	useFastArgon2Params(t)
+
+	const pw = "correct-horse-battery-staple"
+	hash1, err := hashPassword(pw)
+	if err != nil {
+		t.Fatalf("hashPassword failed: %v", err)
+	}
+	if !strings.HasPrefix(hash1, "$argon2id$v=19$m=64,t=1,p=1$") {
+		t.Fatalf("unexpected PHC hash format: %q", hash1)
+	}
+
+	hash2, err := hashPassword(pw)
+	if err != nil {
+		t.Fatalf("second hashPassword failed: %v", err)
+	}
+	if hash1 == hash2 {
+		t.Fatal("expected distinct salts/hashes for repeated hashPassword calls")
+	}
+
+	if !verifyPassword(pw, hash1) {
+		t.Fatal("verifyPassword rejected matching password for hash1")
+	}
+	if !verifyPassword(pw, hash2) {
+		t.Fatal("verifyPassword rejected matching password for hash2")
+	}
+	if verifyPassword("wrong-password", hash1) {
+		t.Fatal("verifyPassword accepted wrong password")
+	}
+	if verifyPassword("", hash1) {
+		t.Fatal("verifyPassword accepted empty password")
+	}
+
+	// Verify hashes produced with different valid parameters verify independently of global settings.
+	argon2Memory = 128
+	argon2Iters = 2
+	customHash, err := hashPassword(pw)
+	if err != nil {
+		t.Fatalf("custom hashPassword failed: %v", err)
+	}
+	argon2Memory = 64
+	argon2Iters = 1
+	if !verifyPassword(pw, customHash) {
+		t.Fatal("verifyPassword failed to honor parameters encoded in PHC string")
+	}
+	if verifyPassword("wrong-password", customHash) {
+		t.Fatal("verifyPassword accepted wrong password against custom PHC string")
+	}
+}
+
+func TestVerifyPasswordRejectsMalformedAndOutOfBounds(t *testing.T) {
+	const (
+		validSalt = "c2FsdHNhbHRzYWx0c2FsdA"
+		validHash = "aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g"
+	)
+
+	cases := []struct {
+		name    string
+		encoded string
+	}{
+		{name: "empty string", encoded: ""},
+		{name: "non-PHC string", encoded: "not-a-hash"},
+		{name: "wrong algorithm argon2i", encoded: "$argon2i$v=19$m=64,t=1,p=1$" + validSalt + "$" + validHash},
+		{name: "too few parts", encoded: "$argon2id$v=19$m=64,t=1,p=1$" + validSalt},
+		{name: "too many parts", encoded: "$argon2id$v=19$m=64,t=1,p=1$" + validSalt + "$" + validHash + "$extra"},
+		{name: "malformed params", encoded: "$argon2id$v=19$badparams$" + validSalt + "$" + validHash},
+		{name: "memory zero", encoded: "$argon2id$v=19$m=0,t=1,p=1$" + validSalt + "$" + validHash},
+		{name: "memory above 256 MiB cap", encoded: "$argon2id$v=19$m=262145,t=1,p=1$" + validSalt + "$" + validHash},
+		{name: "memory huge", encoded: "$argon2id$v=19$m=999999999,t=1,p=1$" + validSalt + "$" + validHash},
+		{name: "iterations zero", encoded: "$argon2id$v=19$m=64,t=0,p=1$" + validSalt + "$" + validHash},
+		{name: "iterations above cap", encoded: "$argon2id$v=19$m=64,t=11,p=1$" + validSalt + "$" + validHash},
+		{name: "parallelism zero", encoded: "$argon2id$v=19$m=64,t=1,p=0$" + validSalt + "$" + validHash},
+		{name: "parallelism above uint8 cap", encoded: "$argon2id$v=19$m=64,t=1,p=256$" + validSalt + "$" + validHash},
+		{name: "invalid base64 salt", encoded: "$argon2id$v=19$m=64,t=1,p=1$!!!not-b64!!!$" + validHash},
+		{name: "invalid base64 hash", encoded: "$argon2id$v=19$m=64,t=1,p=1$" + validSalt + "$!!!not-b64!!!"},
+		{name: "empty hash", encoded: "$argon2id$v=19$m=64,t=1,p=1$" + validSalt + "$"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if verifyPassword("any-password", tc.encoded) {
+				t.Fatalf("verifyPassword unexpectedly accepted %q", tc.encoded)
+			}
+		})
 	}
 }

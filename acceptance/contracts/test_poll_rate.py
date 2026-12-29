@@ -1,132 +1,165 @@
-"""Contract tests for schedule-aware polling rate.
+"""Schedule-aware adaptive polling rate contract tests (live `run-poller` wire sanity).
 
-These tests verify that the poller makes far fewer schedule API calls when no
-games are live or imminent, compared to during live games.  They run the poller
-loop (run-poller) in a background subprocess for a fixed window, then inspect
-the stub's request counters.
+Verifies at the process/network boundary that the compiled `run-poller` daemon
+actually honors `adaptiveSleep` in its main loop (sleeping for far-future games
+and all-Final idle days, while continuing to poll at `POLL_INTERVAL_MS` for
+past-scheduled `Delayed Start` and `Live` games). Detailed math and edge cases
+are verified deterministically in `internal/poller/poller_test.go`.
 
-All assertions are against external wire surfaces only (stub /admin/stats).
-No atbatwatch imports; safe for a future rewrite.
+No atbatwatch imports.
 """
 
+import asyncio
 import json
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-import httpx
+import pytest
 
-from acceptance.conftest import MLB_STUB_BASE_URL
-
-# Game PK and live fixtures shared with e2e tests
-_LIVE_GAME_PK = 823475
-_LIVE_SCHEDULE_PATH = "schedule/schedule_823475_live.json"
+_GAME_PK = 823475
+_SCHEDULE_LIVE_PATH = "schedule/schedule_823475_live.json"
 _LIVE_FEED_PATH = "live_feed/in_progress_game_823475.json"
 
-# How long to let the poller loop run per test (seconds)
-_RUN_SECONDS = 0.25
 
-# Poll interval injected into the poller container for rate tests (milliseconds)
-_FAST_INTERVAL_MS = "25"
-
-
-def _schedule_json(games: list[dict]) -> str:
-    """Minimal MLB schedule response wrapping a list of game dicts."""
+def _schedule_json(
+    abstract_state: str, detailed_state: str, game_time: datetime
+) -> str:
     return json.dumps(
         {
-            "totalItems": len(games),
-            "totalGames": len(games),
-            "totalGamesInProgress": 0,
             "dates": [
                 {
-                    "date": datetime.now(UTC).strftime("%Y-%m-%d"),
-                    "totalGames": len(games),
-                    "games": games,
+                    "games": [
+                        {
+                            "gamePk": _GAME_PK,
+                            "gameDate": game_time.astimezone(timezone.utc).strftime(
+                                "%Y-%m-%dT%H:%M:%SZ"
+                            ),
+                            "status": {
+                                "abstractGameState": abstract_state,
+                                "detailedState": detailed_state,
+                            },
+                            "teams": {
+                                "home": {
+                                    "team": {
+                                        "id": 143,
+                                        "name": "Philadelphia Phillies",
+                                    }
+                                },
+                                "away": {"team": {"id": 144, "name": "Atlanta Braves"}},
+                            },
+                        }
+                    ]
                 }
-            ],
+            ]
         }
     )
 
 
-def _future_game(minutes_from_now: int, status: str = "Scheduled") -> dict:
-    """Minimal game dict with a gameDate offset from now."""
-    game_time = datetime.now(UTC) + timedelta(minutes=minutes_from_now)
-    return {
-        "gamePk": 999999,
-        "gameDate": game_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "status": {"abstractGameState": status, "detailedState": status},
-        "teams": {
-            "home": {"team": {"id": 1, "name": "Home Team"}},
-            "away": {"team": {"id": 2, "name": "Away Team"}},
-        },
-    }
+async def _wait_until(predicate, *, timeout: float = 5.0, interval: float = 0.01):
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"condition not met within {timeout}s")
+        await asyncio.sleep(interval)
 
 
-def _run_poller(start_worker, seconds: float, env: dict | None = None) -> None:
-    """Start the poller loop in the worker container, let it run for `seconds`, then stop it."""
-    with start_worker("run-poller", env=env):
-        time.sleep(seconds)
-
-
-def _stub_stats() -> dict:
-    return httpx.get(f"{MLB_STUB_BASE_URL}/admin/stats", timeout=5).json()
-
-
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
-
-
-def test_idle_day_low_schedule_call_rate(stack, mlb_stub, start_worker):
-    """When no games are live and none are imminent, the schedule endpoint is
-    called only for the initial look-ahead (today + tomorrow), then the poller
-    sleeps for up to 2 hours.  In a 0.25s window it must make at most 3
-    schedule calls total."""
-    # All terminal games — nothing to wake up for today or tomorrow.
+@pytest.mark.parametrize(
+    (
+        "scenario",
+        "abstract_state",
+        "detailed_state",
+        "offset_minutes",
+        "min_calls",
+        "max_calls",
+    ),
+    [
+        # Far-future game (+2h): checks today (and yesterday during 00:00-05:59 ET),
+        # finds nextStart -> sleeps ~1h45m (1..2 schedule calls total).
+        ("future_game", "Preview", "Scheduled", 120, 1, 2),
+        # Idle day (all Final): checks today (+ yesterday overnight ET) + tomorrow,
+        # finds no future game -> sleeps 2h (2..3 schedule calls total).
+        ("all_final", "Final", "Final", -60, 2, 3),
+    ],
+)
+async def test_run_poller_enters_adaptive_sleep(
+    mlb_stub,
+    redis_client,
+    start_worker,
+    scenario,
+    abstract_state,
+    detailed_state,
+    offset_minutes,
+    min_calls,
+    max_calls,
+):
+    """When no games are live or imminent (far-future game or idle all-Final day),
+    `run-poller` enters long adaptive sleep instead of polling at `POLL_INTERVAL_MS`."""
+    game_time = datetime.now(timezone.utc) + timedelta(minutes=offset_minutes)
     mlb_stub.configure(
-        schedule_json=_schedule_json(
-            [_future_game(minutes_from_now=-60, status="Final")]
+        schedule_json=_schedule_json(abstract_state, detailed_state, game_time)
+    )
+
+    with start_worker("run-poller", env={"POLL_INTERVAL_MS": "10"}):
+        await _wait_until(lambda: mlb_stub.stats()["schedule"] >= min_calls)
+        # Wait ~15 poll intervals: an adaptive-sleeping poller stays idle,
+        # whereas a poller ignoring adaptiveSleep would fire 15+ iterations.
+        await asyncio.sleep(0.15)
+        stats = mlb_stub.stats()
+
+    assert min_calls <= stats["schedule"] <= max_calls, (
+        f"[{scenario}] expected run-poller to enter adaptive sleep "
+        f"({min_calls}..{max_calls} schedule calls), got {stats['schedule']}"
+    )
+
+
+async def test_run_poller_polls_normally_for_delayed_start_and_live_games(
+    mlb_stub, redis_client, start_worker
+):
+    """`run-poller` keeps polling at `POLL_INTERVAL_MS` for a past-scheduled
+    Delayed Start game and transitions seamlessly to live polling."""
+    delayed_start = datetime.now(timezone.utc) - timedelta(minutes=10)
+    mlb_stub.configure(
+        schedule_json=_schedule_json("Preview", "Delayed Start", delayed_start)
+    )
+
+    noop_patch = json.dumps(
+        [
+            {
+                "diff": [
+                    {
+                        "op": "replace",
+                        "path": "/metaData/timeStamp",
+                        "value": "20260420_013050",
+                    }
+                ]
+            }
+        ]
+    )
+
+    with start_worker("run-poller", env={"POLL_INTERVAL_MS": "10"}):
+        # Phase A: past-scheduled Delayed Start stays on normalInterval (multiple iterations).
+        await _wait_until(lambda: mlb_stub.stats()["schedule"] >= 5)
+
+        # Phase B: game goes Live; same daemon immediately fetches live feed and diffPatch ticks.
+        mlb_stub.configure(
+            schedule_path=_SCHEDULE_LIVE_PATH,
+            game_pk=_GAME_PK,
+            live_feed_path=_LIVE_FEED_PATH,
+            diff_patch_json_sequence=[noop_patch],
         )
-    )
+        await _wait_until(
+            lambda: (
+                mlb_stub.stats()["live_feed"] >= 1
+                and mlb_stub.stats()["diff_patch"] >= 2
+            )
+        )
 
-    _run_poller(start_worker, _RUN_SECONDS, env={"POLL_INTERVAL_MS": _FAST_INTERVAL_MS})
+    stats = mlb_stub.stats()
+    assert stats["live_feed"] == 1
+    assert stats["diff_patch"] >= 2
 
-    calls = _stub_stats()["schedule"]
-    assert calls <= 3, (
-        f"Expected ≤3 schedule calls when no live/future games, got {calls}. "
-        "Poller may not be sleeping adaptively."
-    )
-
-
-def test_future_game_long_sleep(stack, mlb_stub, start_worker):
-    """When the next game is 60 minutes away, the poller should sleep ~45 minutes
-    (60min - 15min lead = 45min > imminentWindow of 30min), so it makes only the
-    initial schedule call(s) and does not re-poll within the test window."""
-    mlb_stub.configure(
-        schedule_json=_schedule_json([_future_game(minutes_from_now=60)])
-    )
-
-    _run_poller(start_worker, _RUN_SECONDS, env={"POLL_INTERVAL_MS": _FAST_INTERVAL_MS})
-
-    calls = _stub_stats()["schedule"]
-    assert calls <= 3, (
-        f"Expected ≤3 schedule calls with game 60min away, got {calls}. "
-        "Poller may not be honoring the long-sleep path."
-    )
-
-
-def test_live_game_normal_poll_rate(stack, mlb_stub, start_worker):
-    """When a game is live, the poller must poll at roughly the normal interval.
-    With POLL_INTERVAL_MS=25 and a 0.25s window we expect ≥5 schedule calls."""
-    mlb_stub.configure(
-        schedule_path=_LIVE_SCHEDULE_PATH,
-        game_pk=_LIVE_GAME_PK,
-        live_feed_path=_LIVE_FEED_PATH,
-    )
-
-    _run_poller(start_worker, _RUN_SECONDS, env={"POLL_INTERVAL_MS": _FAST_INTERVAL_MS})
-
-    calls = _stub_stats()["schedule"]
-    assert calls >= 5, (
-        f"Expected ≥5 schedule calls during live game (interval=25ms, window=0.25s), got {calls}. "
-        "Poller may be sleeping too long during live games."
-    )
+    transitions = await redis_client.xrange("events:transitions", "-", "+")
+    assert len(transitions) == 2
+    assert {fields["state"] for _, fields in transitions} == {"at_bat", "on_deck"}

@@ -14,9 +14,11 @@ from fastapi import FastAPI, Request, Response
 app = FastAPI()
 
 _SLOW_WEBHOOK_DELAY_S = float(os.environ.get("SLOW_WEBHOOK_DELAY_S", "0.4"))
+_BARRIER_TIMEOUT_S = float(os.environ.get("BARRIER_TIMEOUT_S", "2.0"))
 
 _captured: list[dict] = []
 _attempts: dict[str, int] = {}
+_barriers: dict[str, dict] = {}
 
 
 @app.get("/health")
@@ -46,6 +48,26 @@ async def capture(webhook_id: str, request: Request):
     elif webhook_id.startswith("slow-"):
         await asyncio.sleep(_SLOW_WEBHOOK_DELAY_S)
         status = 200
+    elif webhook_id.startswith("barrier-"):
+        # Format: barrier-<n>-<group>-<rest>. Holds until n concurrent requests
+        # for <group> are simultaneously in flight, then releases immediately
+        # (proving concurrency in milliseconds without wall-clock sleeps).
+        parts = webhook_id.split("-", 3)
+        expected = int(parts[1])
+        group = parts[2]
+        state = _barriers.setdefault(group, {"count": 0, "event": asyncio.Event()})
+        state["count"] += 1
+        if state["count"] >= expected:
+            state["event"].set()
+            status = 200
+        else:
+            try:
+                await asyncio.wait_for(
+                    state["event"].wait(), timeout=_BARRIER_TIMEOUT_S
+                )
+                status = 200
+            except asyncio.TimeoutError:
+                status = 504
     else:
         status = 200
     _captured.append(
@@ -129,4 +151,5 @@ def get_captured(webhook_id: Optional[str] = None, device_token: Optional[str] =
 def delete_captured():
     _captured.clear()
     _attempts.clear()
+    _barriers.clear()
     return {"status": "ok"}
