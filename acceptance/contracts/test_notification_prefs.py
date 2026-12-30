@@ -43,7 +43,11 @@ async def _make_follower(
 
     resp = await http.post(
         "/auth/signup",
-        json={"email": email, "password": "pass", "discord_webhook": webhook_url},
+        json={
+            "email": email,
+            "password": "testpass123",
+            "discord_webhook": webhook_url,
+        },
     )
     assert resp.status_code == 201
     token = resp.json()["token"]
@@ -78,7 +82,7 @@ async def test_patch_prefs_reflected_in_get_follows(http, db):
         "/auth/signup",
         json={
             "email": email,
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "http://x.invalid/h",
         },
     )
@@ -118,7 +122,7 @@ async def test_patch_nonexistent_follow_returns_404(http, db):
         "/auth/signup",
         json={
             "email": email,
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "http://x.invalid/h",
         },
     )

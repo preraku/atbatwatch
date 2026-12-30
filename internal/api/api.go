@@ -3,9 +3,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,13 +21,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/alexedwards/argon2id"
 	jwtlib "github.com/golang-jwt/jwt/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"golang.org/x/crypto/argon2"
 
 	"github.com/preraku/atbatwatch/internal/apns"
 	"github.com/preraku/atbatwatch/internal/metrics"
@@ -39,9 +36,13 @@ import (
 const (
 	jwtAlgorithm        = "HS256"
 	tokenExpireDays     = 30
-	defaultArgon2Memory = 65536
+	defaultArgon2Memory = 19456 // 19 MiB (OWASP minimum for t=2, p=1)
 	defaultArgon2Iters  = 2
-	defaultArgon2Thread = 4
+	defaultArgon2Thread = 1
+	minArgon2Memory     = 64
+	maxArgon2Memory     = 256 * 1024
+	maxArgon2Iters      = 10
+	maxArgon2Threads    = 16
 	argon2KeyLen        = 32
 	argon2SaltLen       = 16
 	defaultDBMaxConns   = 20
@@ -62,13 +63,19 @@ var (
 	dummyPasswordHash   string
 	apiAPNsClient       *apns.Client
 
-	authIPLimiter     *rateLimiter
-	loginEmailLimiter *rateLimiter
-	testNotifLimiter  *rateLimiter
+	authIPLimiter          *rateLimiter
+	loginEmailLimiter      *rateLimiter
+	accountPasswordLimiter *rateLimiter
+	testNotifLimiter       *rateLimiter
 
-	argon2Memory  uint32 = defaultArgon2Memory
-	argon2Iters   uint32 = defaultArgon2Iters
-	argon2Threads uint8  = defaultArgon2Thread
+	defaultArgon2Params = argon2id.Params{
+		Memory:      defaultArgon2Memory,
+		Iterations:  defaultArgon2Iters,
+		Parallelism: defaultArgon2Thread,
+		SaltLength:  argon2SaltLen,
+		KeyLength:   argon2KeyLen,
+	}
+	argon2Params = defaultArgon2Params
 
 	argon2Sem = make(chan struct{}, 4)
 
@@ -227,9 +234,17 @@ func runAPI() error {
 		}
 	}
 
-	argon2Memory = envBoundedUint32("ARGON2_MEMORY_KB", defaultArgon2Memory, 64, 256*1024)
-	argon2Iters = envBoundedUint32("ARGON2_ITERS", defaultArgon2Iters, 1, 10)
-	argon2Threads = uint8(envBoundedUint32("ARGON2_THREADS", defaultArgon2Thread, 1, 16))
+	argon2Params = argon2id.Params{
+		Memory:      envBoundedUint32("ARGON2_MEMORY_KB", defaultArgon2Memory, minArgon2Memory, maxArgon2Memory),
+		Iterations:  envBoundedUint32("ARGON2_ITERS", defaultArgon2Iters, 1, maxArgon2Iters),
+		Parallelism: uint8(envBoundedUint32("ARGON2_THREADS", defaultArgon2Thread, 1, maxArgon2Threads)),
+		SaltLength:  argon2SaltLen,
+		KeyLength:   argon2KeyLen,
+	}
+	if argon2Params.Memory < defaultArgon2Memory {
+		log.Printf("warning: Argon2id memory (%d KiB) is below production default (%d KiB); only use low values in tests",
+			argon2Params.Memory, defaultArgon2Memory)
+	}
 
 	authIPRate := envIntAllowZero("AUTH_IP_RATE_LIMIT_PER_MIN", 30)
 	authIPBurst := 15
@@ -239,6 +254,7 @@ func runAPI() error {
 	authIPLimiter = newRateLimiter(authIPRate, authIPBurst)
 	loginEmailRate := envIntAllowZero("AUTH_EMAIL_RATE_LIMIT_PER_MIN", 10)
 	loginEmailLimiter = newRateLimiter(loginEmailRate, loginEmailRate)
+	accountPasswordLimiter = newRateLimiter(loginEmailRate, loginEmailRate)
 	testNotifRate := envIntAllowZero("TEST_NOTIF_RATE_LIMIT_PER_MIN", 5)
 	testNotifLimiter = newRateLimiter(testNotifRate, testNotifRate)
 
@@ -553,7 +569,7 @@ func writeError(w http.ResponseWriter, status int, detail string) {
 }
 
 // ---------------------------------------------------------------------------
-// Argon2id password hashing (MCF format)
+// Argon2id password hashing (PHC format via alexedwards/argon2id)
 // ---------------------------------------------------------------------------
 
 func envBoundedUint32(key string, def, minVal, maxVal uint32) uint32 {
@@ -563,6 +579,7 @@ func envBoundedUint32(key string, def, minVal, maxVal uint32) uint32 {
 	}
 	v, err := strconv.ParseUint(raw, 10, 32)
 	if err != nil || uint32(v) < minVal || uint32(v) > maxVal {
+		log.Printf("warning: ignoring invalid %s=%q (expected %d..%d); using default %d", key, raw, minVal, maxVal, def)
 		return def
 	}
 	return uint32(v)
@@ -573,8 +590,7 @@ func hashPassword(password string) (string, error) {
 }
 
 func hashPasswordCtx(ctx context.Context, password string) (string, error) {
-	salt := make([]byte, argon2SaltLen)
-	if _, err := rand.Read(salt); err != nil {
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	select {
@@ -583,13 +599,8 @@ func hashPasswordCtx(ctx context.Context, password string) (string, error) {
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
-	hash := argon2.IDKey([]byte(password), salt, argon2Iters, argon2Memory, argon2Threads, argon2KeyLen)
-	enc := base64.RawStdEncoding
-	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s",
-		argon2Memory, argon2Iters, argon2Threads,
-		enc.EncodeToString(salt),
-		enc.EncodeToString(hash),
-	), nil
+	params := argon2Params
+	return argon2id.CreateHash(password, &params)
 }
 
 func verifyPassword(password, encoded string) bool {
@@ -597,34 +608,30 @@ func verifyPassword(password, encoded string) bool {
 }
 
 func verifyPasswordCtx(ctx context.Context, password, encoded string) bool {
-	parts := strings.Split(encoded, "$")
-	// $argon2id$v=19$m=...,t=...,p=...$<salt>$<hash>
-	if len(parts) != 6 || parts[1] != "argon2id" {
+	if ctx.Err() != nil {
 		return false
 	}
-	var m, t, p uint32
-	_, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &m, &t, &p)
-	if err != nil || m == 0 || m > 256*1024 || t == 0 || t > 10 || p == 0 || p > 255 {
+	if !strings.HasPrefix(encoded, "$argon2id$") {
 		return false
 	}
-	enc := base64.RawStdEncoding
-	salt, err := enc.DecodeString(parts[4])
+	params, _, _, err := argon2id.DecodeHash(encoded)
 	if err != nil {
 		return false
 	}
-	expectedHash, err := enc.DecodeString(parts[5])
-	if err != nil || len(expectedHash) == 0 {
+	if params.Memory == 0 || params.Memory > maxArgon2Memory ||
+		params.Iterations == 0 || params.Iterations > maxArgon2Iters ||
+		params.Parallelism == 0 || params.Parallelism > maxArgon2Threads ||
+		params.SaltLength == 0 || params.KeyLength == 0 {
 		return false
 	}
-	keyLen := uint32(len(expectedHash))
 	select {
 	case argon2Sem <- struct{}{}:
 		defer func() { <-argon2Sem }()
 	case <-ctx.Done():
 		return false
 	}
-	hash := argon2.IDKey([]byte(password), salt, t, m, uint8(p), keyLen)
-	return subtle.ConstantTimeCompare(hash, expectedHash) == 1
+	match, err := argon2id.ComparePasswordAndHash(password, encoded)
+	return err == nil && match
 }
 
 // ---------------------------------------------------------------------------
@@ -751,8 +758,8 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "email must be at most 255 characters")
 		return
 	}
-	if len(req.Password) > 1024 {
-		writeError(w, http.StatusUnprocessableEntity, "password must be at most 1024 characters")
+	if len(req.Password) < minPasswordLength || len(req.Password) > 1024 {
+		writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("password must be between %d and 1024 characters", minPasswordLength))
 		return
 	}
 	if req.DiscordWebhook != nil {
@@ -996,6 +1003,15 @@ type updatePasswordRequest struct {
 }
 
 func handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
+	if ok, retry := authIPLimiter.allow(clientIP(r)); !ok {
+		writeRateLimited(w, retry)
+		return
+	}
+	userID := currentUserID(r)
+	if ok, retry := accountPasswordLimiter.allow(strconv.FormatInt(userID, 10)); !ok {
+		writeRateLimited(w, retry)
+		return
+	}
 	var req updatePasswordRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -1013,7 +1029,6 @@ func handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userID := currentUserID(r)
 	ctx := r.Context()
 
 	var currentHash string
@@ -1071,6 +1086,15 @@ type deleteMeRequest struct {
 }
 
 func handleDeleteMe(w http.ResponseWriter, r *http.Request) {
+	if ok, retry := authIPLimiter.allow(clientIP(r)); !ok {
+		writeRateLimited(w, retry)
+		return
+	}
+	userID := currentUserID(r)
+	if ok, retry := accountPasswordLimiter.allow(strconv.FormatInt(userID, 10)); !ok {
+		writeRateLimited(w, retry)
+		return
+	}
 	var req deleteMeRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -1080,7 +1104,6 @@ func handleDeleteMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userID := currentUserID(r)
 	ctx := r.Context()
 
 	var currentHash string

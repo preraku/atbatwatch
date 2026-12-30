@@ -25,7 +25,7 @@ async def test_signup_rejects_ssrf_webhook_urls(http, db, bad_url):
     email = f"ssrf-{uuid.uuid4()}@example.com"
     resp = await http.post(
         "/auth/signup",
-        json={"email": email, "password": "pass", "discord_webhook": bad_url},
+        json={"email": email, "password": "testpass123", "discord_webhook": bad_url},
     )
     assert resp.status_code == 422, (
         f"Expected 422 for webhook URL {bad_url!r}, got {resp.status_code}: {resp.text}"
@@ -38,7 +38,7 @@ async def test_signup_accepts_valid_discord_webhook(http, db):
         "/auth/signup",
         json={
             "email": email,
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "https://discord.com/api/webhooks/123456/abcdef",
         },
     )
@@ -296,7 +296,7 @@ async def test_oversized_fields_return_422_not_500(http, db):
     """Inputs exceeding DB VARCHAR column limits are rejected with 422."""
     r_email = await http.post(
         "/auth/signup",
-        json={"email": ("a" * 250) + "@ex.com", "password": "pass"},
+        json={"email": ("a" * 250) + "@ex.com", "password": "testpass123"},
     )
     assert r_email.status_code == 422
 
@@ -304,7 +304,7 @@ async def test_oversized_fields_return_422_not_500(http, db):
         "/auth/signup",
         json={
             "email": f"longhook-{uuid.uuid4()}@example.com",
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "https://discord.com/api/webhooks/1/" + ("x" * 1020),
         },
     )
@@ -338,7 +338,7 @@ async def _signup_user(http) -> tuple[str, str, str]:
         "/auth/signup",
         json={
             "email": email,
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "http://x.invalid/hook",
         },
     )

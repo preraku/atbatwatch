@@ -39,7 +39,11 @@ async def test_second_pipeline_run_produces_no_extra_notifications(
 
     resp = await http.post(
         "/auth/signup",
-        json={"email": email, "password": "pass", "discord_webhook": webhook_url},
+        json={
+            "email": email,
+            "password": "testpass123",
+            "discord_webhook": webhook_url,
+        },
     )
     token = resp.json()["token"]
     auth = {"Authorization": f"Bearer {token}"}

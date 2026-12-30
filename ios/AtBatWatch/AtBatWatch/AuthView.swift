@@ -83,7 +83,7 @@ struct SignupView: View {
                         .textInputAutocapitalization(.never)
                         .keyboardType(.emailAddress)
                         .autocorrectionDisabled()
-                    SecureField("Password", text: $password)
+                    SecureField("Password (min 8 characters)", text: $password)
                 }
 
                 if let error {
@@ -100,7 +100,7 @@ struct SignupView: View {
                             Text("Create Account").frame(maxWidth: .infinity)
                         }
                     }
-                    .disabled(isLoading || email.isEmpty || password.isEmpty)
+                    .disabled(isLoading || email.isEmpty || password.count < 8)
                 }
             }
             .navigationTitle("Create Account")

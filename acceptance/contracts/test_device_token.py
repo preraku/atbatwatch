@@ -24,7 +24,9 @@ _TOKEN = "ab" * 32
 async def _signup_app_user(http) -> tuple[str, dict]:
     """Sign up without a Discord webhook (mobile app flow). Returns (email, auth headers)."""
     email = f"device-{uuid.uuid4()}@example.com"
-    resp = await http.post("/auth/signup", json={"email": email, "password": "pass"})
+    resp = await http.post(
+        "/auth/signup", json={"email": email, "password": "testpass123"}
+    )
     assert resp.status_code == 201, f"signup failed: {resp.text}"
     return email, {"Authorization": f"Bearer {resp.json()['token']}"}
 
@@ -127,7 +129,7 @@ async def test_webhookless_follower_does_not_block_discord_delivery(
         "/auth/signup",
         json={
             "email": f"discord-{uuid.uuid4()}@example.com",
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": f"{_WEBHOOK_CAPTURE_INTERNAL}/hooks/{webhook_id}",
         },
     )

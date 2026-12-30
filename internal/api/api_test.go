@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/alexedwards/argon2id"
 )
 
 func TestValidateWebhookURL(t *testing.T) {
@@ -286,31 +289,32 @@ func TestCORSMiddlewareVaryOrigin(t *testing.T) {
 }
 
 func TestArgon2ProductionDefaults(t *testing.T) {
-	if defaultArgon2Memory != 65536 {
-		t.Fatalf("defaultArgon2Memory = %d, want 65536", defaultArgon2Memory)
+	if defaultArgon2Memory != 19456 {
+		t.Fatalf("defaultArgon2Memory = %d, want 19456", defaultArgon2Memory)
 	}
 	if defaultArgon2Iters != 2 {
 		t.Fatalf("defaultArgon2Iters = %d, want 2", defaultArgon2Iters)
 	}
-	if defaultArgon2Thread != 4 {
-		t.Fatalf("defaultArgon2Thread = %d, want 4", defaultArgon2Thread)
+	if defaultArgon2Thread != 1 {
+		t.Fatalf("defaultArgon2Thread = %d, want 1", defaultArgon2Thread)
 	}
-	if argon2Memory != defaultArgon2Memory || argon2Iters != defaultArgon2Iters || argon2Threads != defaultArgon2Thread {
-		t.Fatalf("package defaults mutated: memory=%d iters=%d threads=%d",
-			argon2Memory, argon2Iters, argon2Threads)
+	if argon2Params != defaultArgon2Params {
+		t.Fatalf("package defaults mutated: got %+v, want %+v", argon2Params, defaultArgon2Params)
 	}
 }
 
 func useFastArgon2Params(t *testing.T) {
 	t.Helper()
-	origMem, origIters, origThreads := argon2Memory, argon2Iters, argon2Threads
-	argon2Memory = 64
-	argon2Iters = 1
-	argon2Threads = 1
+	orig := argon2Params
+	argon2Params = argon2id.Params{
+		Memory:      64,
+		Iterations:  1,
+		Parallelism: 1,
+		SaltLength:  argon2SaltLen,
+		KeyLength:   argon2KeyLen,
+	}
 	t.Cleanup(func() {
-		argon2Memory = origMem
-		argon2Iters = origIters
-		argon2Threads = origThreads
+		argon2Params = orig
 	})
 }
 
@@ -348,19 +352,31 @@ func TestHashAndVerifyPassword(t *testing.T) {
 	}
 
 	// Verify hashes produced with different valid parameters verify independently of global settings.
-	argon2Memory = 128
-	argon2Iters = 2
+	argon2Params.Memory = 128
+	argon2Params.Iterations = 2
+	argon2Params.Parallelism = 2
 	customHash, err := hashPassword(pw)
 	if err != nil {
 		t.Fatalf("custom hashPassword failed: %v", err)
 	}
-	argon2Memory = 64
-	argon2Iters = 1
+	argon2Params.Memory = 64
+	argon2Params.Iterations = 1
+	argon2Params.Parallelism = 1
 	if !verifyPassword(pw, customHash) {
 		t.Fatal("verifyPassword failed to honor parameters encoded in PHC string")
 	}
 	if verifyPassword("wrong-password", customHash) {
 		t.Fatal("verifyPassword accepted wrong password against custom PHC string")
+	}
+
+	// Context cancellation before semaphore acquisition fails cleanly.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := hashPasswordCtx(canceled, pw); err == nil {
+		t.Fatal("expected canceled hashPasswordCtx to return error")
+	}
+	if verifyPasswordCtx(canceled, pw, hash1) {
+		t.Fatal("expected canceled verifyPasswordCtx to return false")
 	}
 }
 
@@ -376,7 +392,10 @@ func TestVerifyPasswordRejectsMalformedAndOutOfBounds(t *testing.T) {
 	}{
 		{name: "empty string", encoded: ""},
 		{name: "non-PHC string", encoded: "not-a-hash"},
+		{name: "leading garbage before dollar", encoded: "junk$argon2id$v=19$m=64,t=1,p=1$" + validSalt + "$" + validHash},
 		{name: "wrong algorithm argon2i", encoded: "$argon2i$v=19$m=64,t=1,p=1$" + validSalt + "$" + validHash},
+		{name: "wrong version v=18", encoded: "$argon2id$v=18$m=64,t=1,p=1$" + validSalt + "$" + validHash},
+		{name: "malformed version", encoded: "$argon2id$bogus$m=64,t=1,p=1$" + validSalt + "$" + validHash},
 		{name: "too few parts", encoded: "$argon2id$v=19$m=64,t=1,p=1$" + validSalt},
 		{name: "too many parts", encoded: "$argon2id$v=19$m=64,t=1,p=1$" + validSalt + "$" + validHash + "$extra"},
 		{name: "malformed params", encoded: "$argon2id$v=19$badparams$" + validSalt + "$" + validHash},
@@ -386,7 +405,9 @@ func TestVerifyPasswordRejectsMalformedAndOutOfBounds(t *testing.T) {
 		{name: "iterations zero", encoded: "$argon2id$v=19$m=64,t=0,p=1$" + validSalt + "$" + validHash},
 		{name: "iterations above cap", encoded: "$argon2id$v=19$m=64,t=11,p=1$" + validSalt + "$" + validHash},
 		{name: "parallelism zero", encoded: "$argon2id$v=19$m=64,t=1,p=0$" + validSalt + "$" + validHash},
+		{name: "parallelism above max threads cap", encoded: "$argon2id$v=19$m=64,t=1,p=17$" + validSalt + "$" + validHash},
 		{name: "parallelism above uint8 cap", encoded: "$argon2id$v=19$m=64,t=1,p=256$" + validSalt + "$" + validHash},
+		{name: "empty salt", encoded: "$argon2id$v=19$m=64,t=1,p=1$$" + validHash},
 		{name: "invalid base64 salt", encoded: "$argon2id$v=19$m=64,t=1,p=1$!!!not-b64!!!$" + validHash},
 		{name: "invalid base64 hash", encoded: "$argon2id$v=19$m=64,t=1,p=1$" + validSalt + "$!!!not-b64!!!"},
 		{name: "empty hash", encoded: "$argon2id$v=19$m=64,t=1,p=1$" + validSalt + "$"},
@@ -396,6 +417,118 @@ func TestVerifyPasswordRejectsMalformedAndOutOfBounds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if verifyPassword("any-password", tc.encoded) {
 				t.Fatalf("verifyPassword unexpectedly accepted %q", tc.encoded)
+			}
+		})
+	}
+}
+
+func TestEnvBoundedUint32(t *testing.T) {
+	const key = "TEST_ARGON2_BOUNDED_UINT32"
+
+	cases := []struct {
+		name string
+		raw  string
+		want uint32
+	}{
+		{name: "empty uses default", raw: "", want: 19456},
+		{name: "valid value", raw: "1024", want: 1024},
+		{name: "below min uses default", raw: "32", want: 19456},
+		{name: "above max uses default", raw: "999999", want: 19456},
+		{name: "non-numeric uses default", raw: "19MB", want: 19456},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(key, tc.raw)
+			if got := envBoundedUint32(key, 19456, 64, 262144); got != tc.want {
+				t.Fatalf("envBoundedUint32(%q) = %d, want %d", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAccountPasswordEndpointsRateLimited(t *testing.T) {
+	origIP := authIPLimiter
+	origAcct := accountPasswordLimiter
+	authIPLimiter = newRateLimiter(600, 600)
+	accountPasswordLimiter = newRateLimiter(1, 1)
+	t.Cleanup(func() {
+		authIPLimiter = origIP
+		accountPasswordLimiter = origAcct
+	})
+
+	makeAuthedReq := func(method, target, body string, userID int64) *http.Request {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.RemoteAddr = "203.0.113.10:12345"
+		return req.WithContext(context.WithValue(req.Context(), userIDKey{}, userID))
+	}
+
+	// First request for user 1 consumes its single burst token (returns 422 on
+	// empty body before touching dbPool); second request hits 429.
+	rec1 := httptest.NewRecorder()
+	handleUpdatePassword(rec1, makeAuthedReq(http.MethodPatch, "/me/password", `{}`, 1))
+	if rec1.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("first PATCH /me/password = %d, want 422", rec1.Code)
+	}
+
+	rec2 := httptest.NewRecorder()
+	handleUpdatePassword(rec2, makeAuthedReq(http.MethodPatch, "/me/password", `{}`, 1))
+	if rec2.Code != http.StatusTooManyRequests {
+		t.Fatalf("second PATCH /me/password = %d, want 429", rec2.Code)
+	}
+	if rec2.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429 response")
+	}
+
+	// User 1 is also rate-limited on DELETE /me (shared per-account password limiter).
+	rec3 := httptest.NewRecorder()
+	handleDeleteMe(rec3, makeAuthedReq(http.MethodDelete, "/me", `{}`, 1))
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Fatalf("DELETE /me after exhausted limiter = %d, want 429", rec3.Code)
+	}
+
+	// Another user is unaffected by user 1's rate limit.
+	rec4 := httptest.NewRecorder()
+	handleDeleteMe(rec4, makeAuthedReq(http.MethodDelete, "/me", `{}`, 2))
+	if rec4.Code != http.StatusUnauthorized {
+		t.Fatalf("DELETE /me for user 2 = %d, want 401", rec4.Code)
+	}
+}
+
+func TestHandleSignupPasswordLengthValidation(t *testing.T) {
+	origIP := authIPLimiter
+	authIPLimiter = nil
+	t.Cleanup(func() {
+		authIPLimiter = origIP
+	})
+
+	cases := []struct {
+		name     string
+		password string
+		wantMsg  string
+	}{
+		{name: "empty password", password: "", wantMsg: "email and password are required"},
+		{name: "short 4-char password", password: "pass", wantMsg: "password must be between 8 and 1024 characters"},
+		{name: "boundary 7-char password", password: "1234567", wantMsg: "password must be between 8 and 1024 characters"},
+		{name: "over 1024-byte password", password: strings.Repeat("a", 1025), wantMsg: "password must be between 8 and 1024 characters"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"email":"user@example.com","password":%q}`, tc.password)
+			req := httptest.NewRequest(http.MethodPost, "/auth/signup", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			handleSignup(rec, req)
+
+			if rec.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want 422: %s", rec.Code, rec.Body.String())
+			}
+			var resp map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			if resp["detail"] != tc.wantMsg {
+				t.Fatalf("detail = %q, want %q", resp["detail"], tc.wantMsg)
 			}
 		})
 	}

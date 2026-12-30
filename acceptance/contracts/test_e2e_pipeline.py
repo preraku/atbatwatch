@@ -60,7 +60,11 @@ async def _create_user_follow(
 
     resp = await http.post(
         "/auth/signup",
-        json={"email": email, "password": "pass", "discord_webhook": webhook_url},
+        json={
+            "email": email,
+            "password": "testpass123",
+            "discord_webhook": webhook_url,
+        },
     )
     assert resp.status_code == 201
     token = resp.json()["token"]

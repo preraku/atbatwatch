@@ -19,7 +19,7 @@ async def test_signup_happy_path_returns_token_and_user_exists_in_db(http, db):
         "/auth/signup",
         json={
             "email": email,
-            "password": "hunter2",
+            "password": "hunter22",
             "discord_webhook": "http://x.invalid/hook",
         },
     )
@@ -37,7 +37,7 @@ async def test_signup_duplicate_email_returns_409(http, db):
     email = f"dup-{uuid.uuid4()}@example.com"
     payload = {
         "email": email,
-        "password": "pass",
+        "password": "testpass123",
         "discord_webhook": "http://x.invalid/hook",
     }
     r1 = await http.post("/auth/signup", json=payload)
@@ -52,6 +52,18 @@ async def test_signup_missing_field_returns_422(http):
     resp = await http.post(
         "/auth/signup",
         json={"email": f"missing-{uuid.uuid4()}@example.com"},
+    )
+    assert resp.status_code == 422
+
+
+@pytest.mark.parametrize("short_password", ["pass", "1234567"])
+async def test_signup_short_password_returns_422(http, short_password):
+    resp = await http.post(
+        "/auth/signup",
+        json={
+            "email": f"shortpw-{uuid.uuid4()}@example.com",
+            "password": short_password,
+        },
     )
     assert resp.status_code == 422
 
@@ -115,7 +127,7 @@ async def test_me_follows_empty_for_new_user(http, db):
         "/auth/signup",
         json={
             "email": email,
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "http://x.invalid/h",
         },
     )
@@ -132,7 +144,7 @@ async def test_post_follow_then_get_returns_player(http, db):
         "/auth/signup",
         json={
             "email": email,
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "http://x.invalid/h",
         },
     )
@@ -165,7 +177,7 @@ async def test_post_follow_is_idempotent(http, db):
         "/auth/signup",
         json={
             "email": email,
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "http://x.invalid/h",
         },
     )
@@ -194,7 +206,7 @@ async def test_delete_follow_then_second_delete_is_404(http, db):
         "/auth/signup",
         json={
             "email": email,
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "http://x.invalid/h",
         },
     )
@@ -231,7 +243,7 @@ async def test_players_search_one_char_returns_empty_list(http, db, q):
         "/auth/signup",
         json={
             "email": email,
-            "password": "pass",
+            "password": "testpass123",
             "discord_webhook": "http://x.invalid/h",
         },
     )

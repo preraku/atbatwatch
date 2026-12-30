@@ -89,13 +89,13 @@ The API is at `http://localhost:8000`. The auto-generated docs are at `http://lo
 # Sign up
 curl -s -X POST http://localhost:8000/auth/signup \
   -H 'Content-Type: application/json' \
-  -d '{"email":"you@example.com","password":"hunter2","discord_webhook":"https://discord.com/api/webhooks/..."}' \
+  -d '{"email":"you@example.com","password":"hunter22","discord_webhook":"https://discord.com/api/webhooks/..."}' \
   | uv run -m json.tool
 
 # Log in and save the token
 TOKEN=$(curl -s -X POST http://localhost:8000/auth/login \
   -H 'Content-Type: application/json' \
-  -d '{"email":"you@example.com","password":"hunter2"}' \
+  -d '{"email":"you@example.com","password":"hunter22"}' \
   | uv run -c "import sys,json; print(json.load(sys.stdin)['token'])")
 
 # Search for a player

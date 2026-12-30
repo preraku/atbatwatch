@@ -169,7 +169,11 @@ async def test_fanout_produces_delivery_per_follower(
 
     resp = await http.post(
         "/auth/signup",
-        json={"email": email, "password": "pass", "discord_webhook": webhook_url},
+        json={
+            "email": email,
+            "password": "testpass123",
+            "discord_webhook": webhook_url,
+        },
     )
     assert resp.status_code == 201
     token = resp.json()["token"]
@@ -221,7 +225,11 @@ async def test_fanout_delivery_fields_include_user_fields(
 
     resp = await http.post(
         "/auth/signup",
-        json={"email": email, "password": "pass", "discord_webhook": webhook_url},
+        json={
+            "email": email,
+            "password": "testpass123",
+            "discord_webhook": webhook_url,
+        },
     )
     token = resp.json()["token"]
     auth = {"Authorization": f"Bearer {token}"}
@@ -269,7 +277,11 @@ async def test_fanout_pref_values_match_follow_settings(
 
     resp = await http.post(
         "/auth/signup",
-        json={"email": email, "password": "pass", "discord_webhook": webhook_url},
+        json={
+            "email": email,
+            "password": "testpass123",
+            "discord_webhook": webhook_url,
+        },
     )
     token = resp.json()["token"]
     auth = {"Authorization": f"Bearer {token}"}
@@ -310,7 +322,11 @@ async def test_fanout_writes_no_delivery_when_both_prefs_false(
 
     resp = await http.post(
         "/auth/signup",
-        json={"email": email, "password": "pass", "discord_webhook": webhook_url},
+        json={
+            "email": email,
+            "password": "testpass123",
+            "discord_webhook": webhook_url,
+        },
     )
     token = resp.json()["token"]
     auth = {"Authorization": f"Bearer {token}"}
@@ -348,7 +364,11 @@ async def test_fanout_writes_no_delivery_for_on_deck_event_when_notify_on_deck_f
 
     resp = await http.post(
         "/auth/signup",
-        json={"email": email, "password": "pass", "discord_webhook": webhook_url},
+        json={
+            "email": email,
+            "password": "testpass123",
+            "discord_webhook": webhook_url,
+        },
     )
     token = resp.json()["token"]
     auth = {"Authorization": f"Bearer {token}"}
